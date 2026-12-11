@@ -1,284 +1,158 @@
-#include "PluginProcessor.h"
 #include "PluginEditor.h"
-#include <mach-o/loader.h>
-#include <mach-o/fat.h>
-#include <libkern/OSByteOrder.h>
+#include "AppKitShim.h"
 
-OpenVSTHostProcessor::OpenVSTHostProcessor()
-    : AudioProcessor (BusesProperties()
-                      .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
-                      .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
+OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
+    : AudioProcessorEditor (&p), audioProcessor (p)
 {
-    formatManager.addDefaultFormats();
-    patchAllImportedVST3Binaries();
-    scanAvailablePlugins();
-}
-
-OpenVSTHostProcessor::~OpenVSTHostProcessor()
-{
-    const juce::ScopedLock sl (pluginLock);
-    hostedPlugin.reset();
-}
-
-void OpenVSTHostProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
-{
-    currentSampleRate = sampleRate;
-    currentBlockSize = samplesPerBlock;
-
-    const juce::ScopedLock sl (pluginLock);
-    if (hostedPlugin != nullptr)
-        hostedPlugin->prepareToPlay (sampleRate, samplesPerBlock);
-}
-
-void OpenVSTHostProcessor::releaseResources()
-{
-    const juce::ScopedLock sl (pluginLock);
-    if (hostedPlugin != nullptr)
-        hostedPlugin->releaseResources();
-}
-
-bool OpenVSTHostProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
-{
-    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::mono()
-        || layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
-}
-
-void OpenVSTHostProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
-{
-    juce::ScopedNoDenormals noDenormals;
-
-    const juce::ScopedTryLock sl (pluginLock);
-    if (sl.isLocked() && hostedPlugin != nullptr)
+    addAndMakeVisible (pluginSelector);
+    pluginSelector.setTextWhenNothingSelected ("Select a VST3 Plugin...");
+    pluginSelector.onChange = [this]
     {
-        hostedPlugin->processBlock (buffer, midiMessages);
-    }
-    else
-    {
-        for (auto i = getTotalNumInputChannels(); i < getTotalNumOutputChannels(); ++i)
-            buffer.clear (i, 0, buffer.getNumSamples());
-    }
-}
-
-bool OpenVSTHostProcessor::patchMachOBinaryToiOS (const juce::File& binaryFile) const
-{
-    if (! binaryFile.existsAsFile())
-        return false;
-
-    juce::MemoryBlock data;
-    if (! binaryFile.loadFileAsData (data) || data.getSize() < sizeof (mach_header_64))
-        return false;
-
-    auto* base = static_cast<uint8_t*> (data.getData());
-    uint32_t magic = *reinterpret_cast<uint32_t*> (base);
-    uint64_t sliceOffset = 0;
-    uint64_t sliceSize = data.getSize();
-
-    // Handle Universal (Fat) macOS binaries by locating the arm64 slice
-    if (magic == FAT_CIGAM || magic == FAT_MAGIC)
-    {
-        bool swap = (magic == FAT_CIGAM);
-        auto* fatHeader = reinterpret_cast<fat_header*> (base);
-        uint32_t nfat = swap ? OSSwapInt32 (fatHeader->nfat_arch) : fatHeader->nfat_arch;
-        auto* archs = reinterpret_cast<fat_arch*> (base + sizeof (fat_header));
-
-        bool foundArm64 = false;
-        for (uint32_t i = 0; i < nfat; ++i)
+        int idx = pluginSelector.getSelectedItemIndex();
+        if (idx >= 0)
         {
-            cpu_type_t cpu = swap ? OSSwapInt32 (archs[i].cputype) : archs[i].cputype;
-            if (cpu == CPU_TYPE_ARM64)
-            {
-                sliceOffset = swap ? OSSwapInt32 (archs[i].offset) : archs[i].offset;
-                sliceSize = swap ? OSSwapInt32 (archs[i].size) : archs[i].size;
-                foundArm64 = true;
-                break;
-            }
+            audioProcessor.loadPluginByIndex (idx);
+            statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
+            rebuildHostedEditor();
         }
-        if (! foundArm64 || sliceOffset + sliceSize > data.getSize())
-            return false;
-    }
+    };
 
-    auto* slicePtr = base + sliceOffset;
-    auto* header = reinterpret_cast<mach_header_64*> (slicePtr);
-    if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64)
-        return false;
-
-    bool modified = false;
-    uint8_t* cmdPtr = slicePtr + sizeof (mach_header_64);
-
-    for (uint32_t i = 0; i < header->ncmds; ++i)
+    addAndMakeVisible (scanButton);
+    scanButton.onClick = [this]
     {
-        auto* lc = reinterpret_cast<load_command*> (cmdPtr);
-        if (lc->cmd == LC_BUILD_VERSION)
-        {
-            auto* bv = reinterpret_cast<build_version_command*> (cmdPtr);
-            if (bv->platform == PLATFORM_MACOS)
-            {
-                bv->platform = PLATFORM_IOS;
-                bv->minos = (15 << 16); // iOS 15.0
-                bv->sdk = (15 << 16);
-                modified = true;
-            }
-        }
-        cmdPtr += lc->cmdsize;
-    }
+        audioProcessor.patchAllImportedVST3Binaries();
+        audioProcessor.scanAvailablePlugins();
+        refreshPluginDropdown();
+        statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
+    };
 
-    if (modified)
+    addAndMakeVisible (importZipButton);
+    importZipButton.onClick = [this] { importZipBundle(); };
+
+    addAndMakeVisible (genericToggle);
+    genericToggle.setToggleState (false, juce::dontSendNotification);
+    genericToggle.onClick = [this] { rebuildHostedEditor(); };
+
+    addAndMakeVisible (statusLabel);
+    statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
+    statusLabel.setJustificationType (juce::Justification::centredLeft);
+
+    audioProcessor.onPluginLoaded = [this]
     {
-        // Write standalone arm64 slice back cleanly so iOS dyld loads it directly
-        return binaryFile.replaceWithData (slicePtr, (size_t) sliceSize);
-    }
+        juce::MessageManager::callAsync ([this] { rebuildHostedEditor(); });
+    };
 
-    return false;
+    refreshPluginDropdown();
+    rebuildHostedEditor();
+
+    setSize (760, 560);
 }
 
-int OpenVSTHostProcessor::patchAllImportedVST3Binaries()
+OpenVSTHostEditor::~OpenVSTHostEditor()
 {
-    int patchedCount = 0;
-    auto sharedDir = getSharedPluginDirectory();
-
-    for (const auto& entry : juce::RangedDirectoryIterator (sharedDir, true, "*.vst3", juce::File::findDirectories))
-    {
-        auto macosDir = entry.getFile().getChildFile ("Contents").getChildFile ("MacOS");
-        if (macosDir.isDirectory())
-        {
-            for (const auto& binEntry : juce::RangedDirectoryIterator (macosDir, false, "*", juce::File::findFiles))
-            {
-                if (patchMachOBinaryToiOS (binEntry.getFile()))
-                    ++patchedCount;
-            }
-        }
-    }
-
-    return patchedCount;
+    audioProcessor.onPluginLoaded = nullptr;
+    hostedPluginEditor.reset();
+    nativeHostViewComponent.reset();
 }
 
-juce::String OpenVSTHostProcessor::detectAppGroupIdFromProvisioning() const
+void OpenVSTHostEditor::refreshPluginDropdown()
 {
-    auto appBundle = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
-    auto provisionFile = appBundle.getChildFile ("embedded.mobileprovision");
-
-    if (! provisionFile.existsAsFile())
-        provisionFile = appBundle.getParentDirectory().getParentDirectory().getChildFile ("embedded.mobileprovision");
-
-    if (provisionFile.existsAsFile())
-    {
-        auto content = provisionFile.loadFileAsString();
-        auto keyPos = content.indexOf ("com.apple.security.application-groups");
-        if (keyPos >= 0)
-        {
-            auto groupStart = content.indexOf (keyPos, "group.");
-            if (groupStart >= 0)
-            {
-                auto groupEnd = content.indexOf (groupStart, "</string>");
-                if (groupEnd > groupStart)
-                    return content.substring (groupStart, groupEnd).trim();
-            }
-        }
-    }
-
-    return "group.com.openaudio.openvsthost";
+    pluginSelector.clear (juce::dontSendNotification);
+    auto names = audioProcessor.getDiscoveredPluginNames();
+    for (int i = 0; i < names.size(); ++i)
+        pluginSelector.addItem (names[i], i + 1);
 }
 
-juce::File OpenVSTHostProcessor::getSharedPluginDirectory() const
+void OpenVSTHostEditor::rebuildHostedEditor()
 {
-    auto groupId = detectAppGroupIdFromProvisioning();
-    auto groupContainer = juce::File::getContainerForSecurityApplicationGroupIdentifier (groupId);
+    hostedPluginEditor.reset();
+    nativeHostViewComponent.reset();
 
-    if (groupContainer.isDirectory())
-    {
-        auto sharedDir = groupContainer.getChildFile ("ImportedVST3");
-        sharedDir.createDirectory();
-        return sharedDir;
-    }
-
-    auto docsDir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("ImportedVST3");
-    docsDir.createDirectory();
-    return docsDir;
-}
-
-void OpenVSTHostProcessor::scanAvailablePlugins()
-{
-    knownPluginList.clear();
-
-    auto appBundle = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
-    auto bundledDir = appBundle.getChildFile ("BundledVST3");
-
-    if (! bundledDir.isDirectory())
-        bundledDir = appBundle.getParentDirectory().getParentDirectory().getChildFile ("BundledVST3");
-
-    auto sharedDir = getSharedPluginDirectory();
-
-    juce::FileSearchPath searchPath;
-    if (bundledDir.isDirectory())
-        searchPath.add (bundledDir);
-    if (sharedDir.isDirectory())
-        searchPath.add (sharedDir);
-
-    for (int i = 0; i < formatManager.getNumFormats(); ++i)
-    {
-        auto* format = formatManager.getFormat (i);
-        juce::PluginDirectoryScanner scanner (knownPluginList, *format, searchPath, true, juce::File());
-        juce::String pluginBeingScanned;
-        while (scanner.scanNextFile (true, pluginBeingScanned)) {}
-    }
-
-    statusMessage = "Found " + juce::String (knownPluginList.getNumTypes()) + " VST3 plugin(s).";
-}
-
-juce::StringArray OpenVSTHostProcessor::getDiscoveredPluginNames() const
-{
-    juce::StringArray names;
-    for (const auto& desc : knownPluginList.getTypes())
-        names.add (desc.name + " (" + desc.manufacturerName + ")");
-    return names;
-}
-
-void OpenVSTHostProcessor::loadPluginByIndex (int index)
-{
-    auto types = knownPluginList.getTypes();
-    if (! juce::isPositiveAndBelow (index, types.size()))
+    auto* plugin = audioProcessor.getHostedPlugin();
+    if (plugin == nullptr)
         return;
 
-    juce::String errorMessage;
-    auto instance = formatManager.createPluginInstance (types[index], currentSampleRate, currentBlockSize, errorMessage);
-
-    if (instance != nullptr)
+    if (! genericToggle.getToggleState() && plugin->hasEditor())
     {
-        instance->prepareToPlay (currentSampleRate, currentBlockSize);
+        // Mount real desktop plugin GUI via our AppKit -> UIKit shim
+        void* nsViewPtr = nullptr;
+        UIView* hostUIView = CreateDesktopPluginHostView (CGRectMake (0, 0, 740, 480), &nsViewPtr);
+
+        nativeHostViewComponent = std::make_unique<juce::UIViewComponent>();
+        nativeHostViewComponent->setView (hostUIView);
+        addAndMakeVisible (nativeHostViewComponent.get());
+
+        if (auto* editor = plugin->createEditor())
         {
-            const juce::ScopedLock sl (pluginLock);
-            hostedPlugin = std::move (instance);
+            hostedPluginEditor.reset (editor);
+            hostedPluginEditor->addToDesktop (0, nsViewPtr);
+            hostedPluginEditor->setVisible (true);
+            setSize (juce::jmax (500, hostedPluginEditor->getWidth() + 20),
+                     juce::jmax (400, hostedPluginEditor->getHeight() + 86));
         }
-        statusMessage = "Loaded: " + types[index].name;
-        if (onPluginLoaded)
-            onPluginLoaded();
     }
     else
     {
-        statusMessage = "Load failed: " + errorMessage;
+        hostedPluginEditor = std::make_unique<juce::GenericAudioProcessorEditor> (*plugin);
+        addAndMakeVisible (hostedPluginEditor.get());
     }
+
+    resized();
 }
 
-void OpenVSTHostProcessor::getStateInformation (juce::MemoryBlock& destData)
+void OpenVSTHostEditor::importZipBundle()
 {
-    const juce::ScopedLock sl (pluginLock);
-    if (hostedPlugin != nullptr)
-        hostedPlugin->getStateInformation (destData);
+    fileChooser = std::make_unique<juce::FileChooser> ("Select zipped .vst3 bundle", juce::File(), "*.zip");
+    auto flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
+
+    fileChooser->launchAsync (flags, [this] (const juce::FileChooser& fc)
+    {
+        auto file = fc.getResult();
+        if (! file.existsAsFile())
+            return;
+
+        juce::ZipFile zip (file);
+        auto targetDir = audioProcessor.getSharedPluginDirectory();
+        auto result = zip.uncompressTo (targetDir, true);
+
+        if (result.wasOk())
+        {
+            int patched = audioProcessor.patchAllImportedVST3Binaries();
+            audioProcessor.scanAvailablePlugins();
+            refreshPluginDropdown();
+            statusLabel.setText ("Imported & patched " + juce::String (patched) + " VST3(s).", juce::dontSendNotification);
+        }
+        else
+        {
+            statusLabel.setText ("Zip error: " + result.getErrorMessage(), juce::dontSendNotification);
+        }
+    });
 }
 
-void OpenVSTHostProcessor::setStateInformation (const void* data, int sizeInBytes)
+void OpenVSTHostEditor::paint (juce::Graphics& g)
 {
-    const juce::ScopedLock sl (pluginLock);
-    if (hostedPlugin != nullptr)
-        hostedPlugin->setStateInformation (data, sizeInBytes);
+    g.fillAll (juce::Colour (0xff18181b));
 }
 
-juce::AudioProcessorEditor* OpenVSTHostProcessor::createEditor()
+void OpenVSTHostEditor::resized()
 {
-    return new OpenVSTHostEditor (*this);
-}
+    auto area = getLocalBounds().reduced (10);
 
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
-{
-    return new OpenVSTHostProcessor();
+    auto topBar = area.removeFromTop (36);
+    genericToggle.setBounds (topBar.removeFromRight (75));
+    topBar.removeFromRight (6);
+    importZipButton.setBounds (topBar.removeFromRight (95));
+    topBar.removeFromRight (6);
+    scanButton.setBounds (topBar.removeFromRight (65));
+    topBar.removeFromRight (6);
+    pluginSelector.setBounds (topBar);
+
+    area.removeFromTop (6);
+    statusLabel.setBounds (area.removeFromTop (24));
+    area.removeFromTop (8);
+
+    if (nativeHostViewComponent != nullptr)
+        nativeHostViewComponent->setBounds (area);
+    else if (hostedPluginEditor != nullptr)
+        hostedPluginEditor->setBounds (area);
 }
