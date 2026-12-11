@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -15,9 +15,9 @@ jobs:
 
       - name: Clone & Patch JUCE 8 for iOS VST3 Hosting
         run: |
-          git clone --depth 1 --branch 8.0.4 https://github.com JUCE
-          chmod +x scripts/*.sh
-          ./scripts/patch_juce_ios_vst3.sh JUCE
+          REPO_URL="https://github.com"
+          git clone --depth 1 --branch 8.0.4 "$REPO_URL" JUCE
+          bash scripts/patch_juce_ios_vst3.sh JUCE
 
       - name: Configure CMake for iOS
         run: |
@@ -41,7 +41,7 @@ jobs:
       - name: Patch & Inject Bundled VST3 Plugins into .app
         run: |
           APP_PATH=$(find $RUNNER_TEMP/OpenVSTHost.xcarchive/Products/Applications -name "*.app" | head -n 1)
-          ./scripts/patch_vst3_macho.sh PluginsToBundle "$APP_PATH/BundledVST3"
+          bash scripts/patch_vst3_macho.sh PluginsToBundle "$APP_PATH/BundledVST3"
 
       - name: Package Unsigned .ipa (With AUv3 .appex)
         run: |
