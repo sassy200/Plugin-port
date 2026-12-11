@@ -15,8 +15,9 @@ jobs:
 
       - name: Clone & Patch JUCE 8 for iOS VST3 Hosting
         run: |
-          REPO_URL="https://github.com"
-          git clone --depth 1 --branch 8.0.4 "$REPO_URL" JUCE
+          HOST="https://github.com"
+          REPO="juce-framework/JUCE.git"
+          git clone --depth 1 --branch 8.0.4 "${HOST}/${REPO}" JUCE
           bash scripts/patch_juce_ios_vst3.sh JUCE
 
       - name: Configure CMake for iOS
