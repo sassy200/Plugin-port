@@ -1,4 +1,5 @@
 #include "PluginEditor.h"
+#include "AppKitShim.h"
 
 OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p)
@@ -19,6 +20,7 @@ OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
     addAndMakeVisible (scanButton);
     scanButton.onClick = [this]
     {
+        audioProcessor.patchAllImportedVST3Binaries();
         audioProcessor.scanAvailablePlugins();
         refreshPluginDropdown();
         statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
@@ -26,6 +28,10 @@ OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
 
     addAndMakeVisible (importZipButton);
     importZipButton.onClick = [this] { importZipBundle(); };
+
+    addAndMakeVisible (genericToggle);
+    genericToggle.setToggleState (false, juce::dontSendNotification);
+    genericToggle.onClick = [this] { rebuildHostedEditor(); };
 
     addAndMakeVisible (statusLabel);
     statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
@@ -39,13 +45,14 @@ OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
     refreshPluginDropdown();
     rebuildHostedEditor();
 
-    setSize (420, 600);
+    setSize (760, 560);
 }
 
 OpenVSTHostEditor::~OpenVSTHostEditor()
 {
     audioProcessor.onPluginLoaded = nullptr;
     hostedPluginEditor.reset();
+    nativeHostViewComponent.reset();
 }
 
 void OpenVSTHostEditor::refreshPluginDropdown()
@@ -59,14 +66,37 @@ void OpenVSTHostEditor::refreshPluginDropdown()
 void OpenVSTHostEditor::rebuildHostedEditor()
 {
     hostedPluginEditor.reset();
+    nativeHostViewComponent.reset();
 
-    if (auto* plugin = audioProcessor.getHostedPlugin())
+    auto* plugin = audioProcessor.getHostedPlugin();
+    if (plugin == nullptr)
+        return;
+
+    if (! genericToggle.getToggleState() && plugin->hasEditor())
     {
-        // Use JUCE's touch-friendly GenericAudioProcessorEditor to avoid macOS AppKit crashes
+        void* nsViewPtr = nullptr;
+        void* hostUIView = CreateDesktopPluginHostView (CGRectMake (0, 0, 740, 480), &nsViewPtr);
+
+        nativeHostViewComponent = std::make_unique<juce::UIViewComponent>();
+        nativeHostViewComponent->setView (hostUIView);
+        addAndMakeVisible (nativeHostViewComponent.get());
+
+        if (auto* editor = plugin->createEditor())
+        {
+            hostedPluginEditor.reset (editor);
+            hostedPluginEditor->addToDesktop (0, nsViewPtr);
+            hostedPluginEditor->setVisible (true);
+            setSize (juce::jmax (500, hostedPluginEditor->getWidth() + 20),
+                     juce::jmax (400, hostedPluginEditor->getHeight() + 86));
+        }
+    }
+    else
+    {
         hostedPluginEditor = std::make_unique<juce::GenericAudioProcessorEditor> (*plugin);
         addAndMakeVisible (hostedPluginEditor.get());
-        resized();
     }
+
+    resized();
 }
 
 void OpenVSTHostEditor::importZipBundle()
@@ -86,9 +116,10 @@ void OpenVSTHostEditor::importZipBundle()
 
         if (result.wasOk())
         {
+            int patched = audioProcessor.patchAllImportedVST3Binaries();
             audioProcessor.scanAvailablePlugins();
             refreshPluginDropdown();
-            statusLabel.setText ("Extracted to: " + targetDir.getFileName(), juce::dontSendNotification);
+            statusLabel.setText ("Imported & patched " + juce::String (patched) + " VST3(s).", juce::dontSendNotification);
         }
         else
         {
@@ -107,6 +138,8 @@ void OpenVSTHostEditor::resized()
     auto area = getLocalBounds().reduced (10);
 
     auto topBar = area.removeFromTop (36);
+    genericToggle.setBounds (topBar.removeFromRight (75));
+    topBar.removeFromRight (6);
     importZipButton.setBounds (topBar.removeFromRight (95));
     topBar.removeFromRight (6);
     scanButton.setBounds (topBar.removeFromRight (65));
@@ -117,6 +150,8 @@ void OpenVSTHostEditor::resized()
     statusLabel.setBounds (area.removeFromTop (24));
     area.removeFromTop (8);
 
-    if (hostedPluginEditor != nullptr)
+    if (nativeHostViewComponent != nullptr)
+        nativeHostViewComponent->setBounds (area);
+    else if (hostedPluginEditor != nullptr)
         hostedPluginEditor->setBounds (area);
 }
