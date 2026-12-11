@@ -25,8 +25,8 @@
 @end
 
 @interface ShimNSWindow : NSObject
-@property (nonatomic, weak) UIView* backingView;
-@property (nonatomic, strong) id firstResponder;
+@property (nonatomic, assign) UIView* backingView;
+@property (nonatomic, retain) id firstResponder;
 @end
 
 @implementation ShimNSWindow
@@ -36,31 +36,38 @@
 - (CGFloat)backingScaleFactor { return [UIScreen mainScreen].scale; }
 - (BOOL)makeFirstResponder:(id)responder { self.firstResponder = responder; return YES; }
 - (CGPoint)mouseLocationOutsideOfEventStream { return CGPointZero; }
+- (void)dealloc { [_firstResponder release]; [super dealloc]; }
 @end
 
 @interface ShimNSView : NSObject
-@property (nonatomic, strong) UIView* uiView;
-@property (nonatomic, strong) ShimNSWindow* window;
-@property (nonatomic, weak) ShimNSView* superview;
-@property (nonatomic, strong) NSMutableArray<ShimNSView*>* subviews;
+@property (nonatomic, retain) UIView* uiView;
+@property (nonatomic, assign) ShimNSWindow* window;
+@property (nonatomic, assign) ShimNSView* superview;
+@property (nonatomic, retain) NSMutableArray<ShimNSView*>* subviews;
 @property (nonatomic, assign) CGRect frame;
 @property (nonatomic, assign) BOOL hidden;
 @property (nonatomic, assign) BOOL wantsLayer;
-@property (nonatomic, strong) CALayer* layer;
+@property (nonatomic, retain) CALayer* layer;
 @end
 
 @implementation ShimNSView
 - (instancetype)initWithFrame:(CGRect)frameRect {
     if (self = [super init]) {
         _frame = frameRect;
-        _subviews = [NSMutableArray array];
+        _subviews = [[NSMutableArray alloc] init];
         _uiView = [[UIView alloc] initWithFrame:frameRect];
         _uiView.backgroundColor = [UIColor clearColor];
         _uiView.clipsToBounds = YES;
-        _layer = _uiView.layer;
+        _layer = [_uiView.layer retain];
         _wantsLayer = YES;
     }
     return self;
+}
+- (void)dealloc {
+    [_uiView release];
+    [_subviews release];
+    [_layer release];
+    [super dealloc];
 }
 - (CGRect)bounds { return CGRectMake(0, 0, self.frame.size.width, self.frame.size.height); }
 - (void)setFrame:(CGRect)frame { _frame = frame; self.uiView.frame = frame; }
@@ -98,7 +105,7 @@
 - (BOOL)becomeFirstResponder { return YES; }
 - (BOOL)resignFirstResponder { return YES; }
 - (void)dispatchEventSelector:(SEL)sel withEvent:(ShimNSEvent*)event {
-    ShimNSView* target = self.subviews.lastObject ?: self;
+    ShimNSView* target = (self.subviews.lastObject != nil) ? self.subviews.lastObject : self;
     if ([target respondsToSelector:sel]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -124,8 +131,8 @@ static void RegisterAppKitRuntimeShims(void) {
 }
 
 @interface DesktopPluginHostUIView : UIView
-@property (nonatomic, strong) ShimNSView* rootNSView;
-@property (nonatomic, strong) ShimNSWindow* shimWindow;
+@property (nonatomic, retain) ShimNSView* rootNSView;
+@property (nonatomic, retain) ShimNSWindow* shimWindow;
 @end
 
 @implementation DesktopPluginHostUIView
@@ -140,15 +147,21 @@ static void RegisterAppKitRuntimeShims(void) {
         _rootNSView.window = _shimWindow;
         [self addSubview:_rootNSView.uiView];
 
-        UIHoverGestureRecognizer* hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(handleHover:)];
+        UIHoverGestureRecognizer* hover = [[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(handleHover:)] autorelease];
         [self addGestureRecognizer:hover];
 
-        UIPanGestureRecognizer* scroll = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleScroll:)];
+        UIPanGestureRecognizer* scroll = [[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleScroll:)] autorelease];
         scroll.allowedScrollTypesMask = UIScrollTypeMaskAll;
         scroll.minimumNumberOfTouches = 2;
         [self addGestureRecognizer:scroll];
     }
     return self;
+}
+
+- (void)dealloc {
+    [_rootNSView release];
+    [_shimWindow release];
+    [super dealloc];
 }
 
 - (void)layoutSubviews {
@@ -161,7 +174,7 @@ static void RegisterAppKitRuntimeShims(void) {
 - (BOOL)canBecomeFirstResponder { return YES; }
 
 - (ShimNSEvent*)makeMouseEventAt:(CGPoint)pt type:(NSUInteger)type button:(NSInteger)btn clicks:(NSInteger)clicks {
-    ShimNSEvent* ev = [[ShimNSEvent alloc] init];
+    ShimNSEvent* ev = [[[ShimNSEvent alloc] init] autorelease];
     ev.type = type;
     ev.locationInWindow = pt;
     ev.buttonNumber = btn;
@@ -191,7 +204,7 @@ static void RegisterAppKitRuntimeShims(void) {
     CGPoint pt = [t locationInView:self];
     BOOL right = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
     SEL sel = right ? NSSelectorFromString(@"rightMouseDown:") : NSSelectorFromString(@"mouseDown:");
-    [self.rootNSView dispatchEventSelector:sel withEvent:[self makeMouseEventAt:pt type:(right ? 3 : 1) button:(right ? 1 : 0) clicks:t.tapCount]];
+    [self.rootNSView dispatchEventSelector:sel withEvent:[self makeMouseEventAt:pt type:(right ? 3 : 1) button:(right ? 1 : 0) clicks:(NSInteger)t.tapCount]];
 }
 
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
@@ -213,7 +226,7 @@ static void RegisterAppKitRuntimeShims(void) {
 - (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
     for (UIPress* press in presses) {
         if (press.key) {
-            ShimNSEvent* ev = [[ShimNSEvent alloc] init];
+            ShimNSEvent* ev = [[[ShimNSEvent alloc] init] autorelease];
             ev.type = 10;
             ev.characters = press.key.characters;
             ev.charactersIgnoringModifiers = press.key.charactersIgnoringModifiers;
@@ -227,7 +240,7 @@ static void RegisterAppKitRuntimeShims(void) {
 - (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
     for (UIPress* press in presses) {
         if (press.key) {
-            ShimNSEvent* ev = [[ShimNSEvent alloc] init];
+            ShimNSEvent* ev = [[[ShimNSEvent alloc] init] autorelease];
             ev.type = 11;
             ev.characters = press.key.characters;
             ev.charactersIgnoringModifiers = press.key.charactersIgnoringModifiers;
@@ -243,13 +256,14 @@ static void RegisterAppKitRuntimeShims(void) {
 extern "C" void* CreateDesktopPluginHostView(CGRect frame, void** outNSViewPtr) {
     DesktopPluginHostUIView* host = [[DesktopPluginHostUIView alloc] initWithFrame:frame];
     if (outNSViewPtr)
-        *outNSViewPtr = (__bridge void*)host.rootNSView;
-    return (__bridge_retained void*)host;
+        *outNSViewPtr = (void*)host.rootNSView;
+    return (void*)host;
 }
 
 extern "C" void DestroyDesktopPluginHostView(void* hostView) {
     if (hostView) {
-        UIView* view = (__bridge_transfer UIView*)hostView;
+        UIView* view = (UIView*)hostView;
         [view removeFromSuperview];
+        [view release];
     }
 }
