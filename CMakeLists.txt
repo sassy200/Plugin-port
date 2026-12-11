@@ -4,15 +4,14 @@ project(OpenVSTHost VERSION 1.0.0)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Uses the JUCE directory cloned and patched by GitHub Actions
 add_subdirectory(JUCE)
 
 juce_add_plugin(OpenVSTHost
     COMPANY_NAME "OpenAudio"
     BUNDLE_ID "com.openaudio.openvsthost"
-    IS_SYNTH TRUE
-    NEEDS_MIDI_INPUT TRUE
-    NEEDS_MIDI_OUTPUT TRUE
+    IS_SYNTH FALSE
+    NEEDS_MIDI_INPUT FALSE
+    NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
@@ -34,6 +33,8 @@ target_sources(OpenVSTHost
         Source/PluginProcessor.h
         Source/PluginEditor.cpp
         Source/PluginEditor.h
+        Source/AppKitShim.h
+        Source/AppKitShim.mm
 )
 
 target_compile_definitions(OpenVSTHost
@@ -51,6 +52,9 @@ target_link_libraries(OpenVSTHost
         juce::juce_audio_utils
         juce::juce_audio_processors
         juce::juce_gui_extra
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework CoreGraphics"
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
