@@ -16,9 +16,11 @@ private:
     juce::ComboBox pluginSelector;
     juce::TextButton scanButton { "Scan" };
     juce::TextButton importZipButton { "Import .zip" };
+    juce::ToggleButton genericToggle { "Sliders" };
     juce::Label statusLabel;
 
     std::unique_ptr<juce::AudioProcessorEditor> hostedPluginEditor;
+    std::unique_ptr<juce::UIViewComponent> nativeHostViewComponent;
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     void refreshPluginDropdown();
