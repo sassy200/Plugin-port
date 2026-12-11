@@ -31,9 +31,10 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    // Plugin Hosting & Scanning
+    // Plugin Hosting, Scanning & On-Device Mach-O Patching
     void scanAvailablePlugins();
     void loadPluginByIndex (int index);
+    int patchAllImportedVST3Binaries();
     juce::StringArray getDiscoveredPluginNames() const;
     juce::AudioPluginInstance* getHostedPlugin() const { return hostedPlugin.get(); }
     juce::String getStatusMessage() const { return statusMessage; }
@@ -45,13 +46,14 @@ private:
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPluginList;
     std::unique_ptr<juce::AudioPluginInstance> hostedPlugin;
-    juce::String statusMessage { "Ready. Tap Scan or select a bundled VST3." };
+    juce::String statusMessage { "Ready. Import a .zip or select a bundled VST3." };
     juce::CriticalSection pluginLock;
 
     double currentSampleRate = 44100.0;
     int currentBlockSize = 512;
 
     juce::String detectAppGroupIdFromProvisioning() const;
+    bool patchMachOBinaryToiOS (const juce::File& binaryFile) const;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OpenVSTHostProcessor)
 };
