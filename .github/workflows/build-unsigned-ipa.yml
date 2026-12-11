@@ -1,0 +1,57 @@
+name: Build Unsigned iOS IPA (Standalone + AUv3)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone & Patch JUCE 8 for iOS VST3 Hosting
+        run: |
+          git clone --depth 1 --branch 8.0.4 https://github.com JUCE
+          chmod +x scripts/*.sh
+          ./scripts/patch_juce_ios_vst3.sh JUCE
+
+      - name: Configure CMake for iOS
+        run: |
+          cmake -B build -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64
+
+      - name: Build Unsigned Release Archive
+        run: |
+          xcodebuild archive \
+            -project build/OpenVSTHost.xcodeproj \
+            -scheme OpenVSTHost_All \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath $RUNNER_TEMP/OpenVSTHost.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Patch & Inject Bundled VST3 Plugins into .app
+        run: |
+          APP_PATH=$(find $RUNNER_TEMP/OpenVSTHost.xcarchive/Products/Applications -name "*.app" | head -n 1)
+          ./scripts/patch_vst3_macho.sh PluginsToBundle "$APP_PATH/BundledVST3"
+
+      - name: Package Unsigned .ipa (With AUv3 .appex)
+        run: |
+          mkdir -p $RUNNER_TEMP/Payload
+          cp -r $RUNNER_TEMP/OpenVSTHost.xcarchive/Products/Applications/*.app $RUNNER_TEMP/Payload/
+          cd $RUNNER_TEMP
+          zip -r OpenVSTHost-Unsigned.ipa Payload
+
+      - name: Upload Unsigned .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenVSTHost-Unsigned-IPA
+          path: ${{ runner.temp }}/OpenVSTHost-Unsigned.ipa
