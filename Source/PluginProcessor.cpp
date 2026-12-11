@@ -1,5 +1,8 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <mach-o/loader.h>
+#include <mach-o/fat.h>
+#include <libkern/OSByteOrder.h>
 
 OpenVSTHostProcessor::OpenVSTHostProcessor()
     : AudioProcessor (BusesProperties()
@@ -7,6 +10,7 @@ OpenVSTHostProcessor::OpenVSTHostProcessor()
                       .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 {
     formatManager.addDefaultFormats();
+    patchAllImportedVST3Binaries();
     scanAvailablePlugins();
 }
 
@@ -35,11 +39,8 @@ void OpenVSTHostProcessor::releaseResources()
 
 bool OpenVSTHostProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::mono()
-     && layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo())
-        return false;
-
-    return true;
+    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::mono()
+        || layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
 }
 
 void OpenVSTHostProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
@@ -53,10 +54,102 @@ void OpenVSTHostProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
     }
     else
     {
-        // Pass audio through cleanly if no plugin is loaded yet
         for (auto i = getTotalNumInputChannels(); i < getTotalNumOutputChannels(); ++i)
             buffer.clear (i, 0, buffer.getNumSamples());
     }
+}
+
+bool OpenVSTHostProcessor::patchMachOBinaryToiOS (const juce::File& binaryFile) const
+{
+    if (! binaryFile.existsAsFile())
+        return false;
+
+    juce::MemoryBlock data;
+    if (! binaryFile.loadFileAsData (data) || data.getSize() < sizeof (mach_header_64))
+        return false;
+
+    auto* base = static_cast<uint8_t*> (data.getData());
+    uint32_t magic = *reinterpret_cast<uint32_t*> (base);
+    uint64_t sliceOffset = 0;
+    uint64_t sliceSize = data.getSize();
+
+    // Handle Universal (Fat) macOS binaries by locating the arm64 slice
+    if (magic == FAT_CIGAM || magic == FAT_MAGIC)
+    {
+        bool swap = (magic == FAT_CIGAM);
+        auto* fatHeader = reinterpret_cast<fat_header*> (base);
+        uint32_t nfat = swap ? OSSwapInt32 (fatHeader->nfat_arch) : fatHeader->nfat_arch;
+        auto* archs = reinterpret_cast<fat_arch*> (base + sizeof (fat_header));
+
+        bool foundArm64 = false;
+        for (uint32_t i = 0; i < nfat; ++i)
+        {
+            cpu_type_t cpu = swap ? OSSwapInt32 (archs[i].cputype) : archs[i].cputype;
+            if (cpu == CPU_TYPE_ARM64)
+            {
+                sliceOffset = swap ? OSSwapInt32 (archs[i].offset) : archs[i].offset;
+                sliceSize = swap ? OSSwapInt32 (archs[i].size) : archs[i].size;
+                foundArm64 = true;
+                break;
+            }
+        }
+        if (! foundArm64 || sliceOffset + sliceSize > data.getSize())
+            return false;
+    }
+
+    auto* slicePtr = base + sliceOffset;
+    auto* header = reinterpret_cast<mach_header_64*> (slicePtr);
+    if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64)
+        return false;
+
+    bool modified = false;
+    uint8_t* cmdPtr = slicePtr + sizeof (mach_header_64);
+
+    for (uint32_t i = 0; i < header->ncmds; ++i)
+    {
+        auto* lc = reinterpret_cast<load_command*> (cmdPtr);
+        if (lc->cmd == LC_BUILD_VERSION)
+        {
+            auto* bv = reinterpret_cast<build_version_command*> (cmdPtr);
+            if (bv->platform == PLATFORM_MACOS)
+            {
+                bv->platform = PLATFORM_IOS;
+                bv->minos = (15 << 16); // iOS 15.0
+                bv->sdk = (15 << 16);
+                modified = true;
+            }
+        }
+        cmdPtr += lc->cmdsize;
+    }
+
+    if (modified)
+    {
+        // Write standalone arm64 slice back cleanly so iOS dyld loads it directly
+        return binaryFile.replaceWithData (slicePtr, (size_t) sliceSize);
+    }
+
+    return false;
+}
+
+int OpenVSTHostProcessor::patchAllImportedVST3Binaries()
+{
+    int patchedCount = 0;
+    auto sharedDir = getSharedPluginDirectory();
+
+    for (const auto& entry : juce::RangedDirectoryIterator (sharedDir, true, "*.vst3", juce::File::findDirectories))
+    {
+        auto macosDir = entry.getFile().getChildFile ("Contents").getChildFile ("MacOS");
+        if (macosDir.isDirectory())
+        {
+            for (const auto& binEntry : juce::RangedDirectoryIterator (macosDir, false, "*", juce::File::findFiles))
+            {
+                if (patchMachOBinaryToiOS (binEntry.getFile()))
+                    ++patchedCount;
+            }
+        }
+    }
+
+    return patchedCount;
 }
 
 juce::String OpenVSTHostProcessor::detectAppGroupIdFromProvisioning() const
@@ -64,7 +157,6 @@ juce::String OpenVSTHostProcessor::detectAppGroupIdFromProvisioning() const
     auto appBundle = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
     auto provisionFile = appBundle.getChildFile ("embedded.mobileprovision");
 
-    // If running inside .appex (AUv3), check parent .app bundle
     if (! provisionFile.existsAsFile())
         provisionFile = appBundle.getParentDirectory().getParentDirectory().getChildFile ("embedded.mobileprovision");
 
@@ -99,7 +191,6 @@ juce::File OpenVSTHostProcessor::getSharedPluginDirectory() const
         return sharedDir;
     }
 
-    // Fallback to local Documents folder if sideloader stripped App Groups
     auto docsDir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("ImportedVST3");
     docsDir.createDirectory();
     return docsDir;
@@ -109,15 +200,12 @@ void OpenVSTHostProcessor::scanAvailablePlugins()
 {
     knownPluginList.clear();
 
-    // 1. Scan bundled plugins inside the .app (signed by SideStore/AltStore)
     auto appBundle = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
     auto bundledDir = appBundle.getChildFile ("BundledVST3");
 
-    // If running inside AUv3 (.appex), look inside main .app/BundledVST3
     if (! bundledDir.isDirectory())
         bundledDir = appBundle.getParentDirectory().getParentDirectory().getChildFile ("BundledVST3");
 
-    // 2. Scan shared App Group / Documents folder
     auto sharedDir = getSharedPluginDirectory();
 
     juce::FileSearchPath searchPath;
