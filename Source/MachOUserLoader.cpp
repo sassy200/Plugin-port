@@ -5,14 +5,42 @@
 #include <libkern/OSByteOrder.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 
 namespace
 {
+// If the app CRASHES right after loading a plugin, try removing UC_PROT_EXEC here.
+// Without EXEC, Unicorn cannot fetch instructions (UC_ERR_FETCH_PROT).
+constexpr uint32_t kGuestCodePerms = UC_PROT_READ | UC_PROT_WRITE | UC_PROT_EXEC;
+constexpr uint32_t kGuestDataPerms = UC_PROT_READ | UC_PROT_WRITE;
+
+constexpr uint32_t kSectInitFuncOffsets = 0x16; // S_INIT_FUNC_OFFSETS
+
 constexpr uint64_t alignUp (uint64_t val, uint64_t align)
 {
     return (val + align - 1) & ~(align - 1);
+}
+
+juce::String hexStr (uint64_t v)
+{
+    return "0x" + juce::String::toHexString (static_cast<juce::int64> (v));
+}
+
+float lowFloat (double d)
+{
+    float f;
+    std::memcpy (&f, &d, 4);
+    return f;
+}
+
+double packFloat (float f)
+{
+    double d = 0.0;
+    std::memcpy (&d, &f, 4);
+    return d;
 }
 
 // Self-contained Apple dyld chained fixup structs (works on all Xcode SDKs)
@@ -42,13 +70,6 @@ struct LocalChainedStartsInSegment
     uint32_t max_valid_pointer;
     uint16_t page_count;
     uint16_t page_start[1];
-};
-
-struct LocalChainedImport
-{
-    uint32_t lib_ordinal : 8;
-    uint32_t weak_import : 1;
-    uint32_t name_offset : 23;
 };
 
 enum
@@ -90,6 +111,54 @@ int64_t readSLEB128 (const uint8_t*& p, const uint8_t* end)
         result |= -(1LL << bit);
     return result;
 }
+
+// ---- math imports (double and float versions) ----
+struct MathEntry
+{
+    double (*d1) (double) = nullptr;
+    double (*d2) (double, double) = nullptr;
+    float (*f1) (float) = nullptr;
+    float (*f2) (float, float) = nullptr;
+};
+
+const std::unordered_map<std::string, MathEntry>& mathTable()
+{
+    static const std::unordered_map<std::string, MathEntry> table = []
+    {
+        std::unordered_map<std::string, MathEntry> m;
+
+        auto add1 = [&m] (const char* n, double (*d) (double), float (*f) (float))
+        {
+            MathEntry a; a.d1 = d; m[std::string ("_") + n] = a;
+            MathEntry b; b.f1 = f; m[std::string ("_") + n + "f"] = b;
+        };
+
+        auto add2 = [&m] (const char* n, double (*d) (double, double), float (*f) (float, float))
+        {
+            MathEntry a; a.d2 = d; m[std::string ("_") + n] = a;
+            MathEntry b; b.f2 = f; m[std::string ("_") + n + "f"] = b;
+        };
+
+#define VST_M1(fn) add1 (#fn, [] (double v) { return std::fn (v); }, [] (float v) { return std::fn (v); });
+#define VST_M2(fn) add2 (#fn, [] (double a, double b) { return std::fn (a, b); }, [] (float a, float b) { return std::fn (a, b); });
+        VST_M1 (sin) VST_M1 (cos) VST_M1 (tan) VST_M1 (asin) VST_M1 (acos) VST_M1 (atan)
+        VST_M1 (sinh) VST_M1 (cosh) VST_M1 (tanh) VST_M1 (asinh) VST_M1 (acosh) VST_M1 (atanh)
+        VST_M1 (exp) VST_M1 (exp2) VST_M1 (expm1) VST_M1 (log) VST_M1 (log2) VST_M1 (log10) VST_M1 (log1p)
+        VST_M1 (sqrt) VST_M1 (cbrt) VST_M1 (floor) VST_M1 (ceil) VST_M1 (fabs) VST_M1 (round) VST_M1 (trunc)
+        VST_M2 (pow) VST_M2 (atan2) VST_M2 (fmod) VST_M2 (hypot) VST_M2 (copysign) VST_M2 (fmin) VST_M2 (fmax)
+#undef VST_M1
+#undef VST_M2
+
+        MathEntry e10d; e10d.d1 = [] (double v) { return std::pow (10.0, v); };
+        m["___exp10"] = e10d;
+        MathEntry e10f; e10f.f1 = [] (float v) { return std::pow (10.0f, v); };
+        m["___exp10f"] = e10f;
+
+        return m;
+    }();
+
+    return table;
+}
 } // namespace
 
 MachOUserLoader::MachOUserLoader() = default;
@@ -97,6 +166,35 @@ MachOUserLoader::MachOUserLoader() = default;
 MachOUserLoader::~MachOUserLoader()
 {
     unload();
+}
+
+void MachOUserLoader::setError (const juce::String& message)
+{
+    if (lastError.isEmpty())
+        lastError = message;
+}
+
+void MachOUserLoader::noteUnresolved (const std::string& name)
+{
+    if (unresolvedSet.insert (name).second)
+        unresolvedImports.push_back (name);
+}
+
+juce::StringArray MachOUserLoader::getUnresolvedImports() const
+{
+    juce::StringArray out;
+    constexpr size_t maxShown = 30;
+
+    for (size_t i = 0; i < unresolvedImports.size(); ++i)
+    {
+        if (i >= maxShown)
+        {
+            out.add ("... +" + juce::String (static_cast<int> (unresolvedImports.size() - maxShown)) + " more");
+            break;
+        }
+        out.add (juce::String (unresolvedImports[i]));
+    }
+    return out;
 }
 
 void MachOUserLoader::unload()
@@ -108,6 +206,8 @@ void MachOUserLoader::unload()
         uc_close (uc);
         uc = nullptr;
     }
+    codeHook = 0;
+    memHook = 0;
 
     for (const auto& seg : mappedSegments)
     {
@@ -124,27 +224,47 @@ void MachOUserLoader::unload()
     exportedSymbols.clear();
     importTrampolines.clear();
     trampolineIndexToName.clear();
+    trampolineHandlers.clear();
+    initSections.clear();
     initFunctions.clear();
+    tlsRegularPieces.clear();
+    pthreadValues.clear();
+    tlsStart = UINT64_MAX;
+    tlsEnd = 0;
+    tlsBlock = 0;
+    minVmAddr = UINT64_MAX;
+    imageBase = 0;
+    vmSlide = 0;
     arenaOffset = 0;
+    nextPthreadKey = 1;
     loaded = false;
+    // NOTE: lastError / unresolvedImports are kept on purpose so they can be read after a failure.
 }
 
 bool MachOUserLoader::loadBinary (const juce::File& binaryFile, juce::String& outError)
 {
     unload();
+    lastError.clear();
+    lastImportCalled.clear();
+    unresolvedImports.clear();
+    unresolvedSet.clear();
+    firstAutoMapAddr = 0;
+    stoppedByHost = false;
+
+    auto fail = [this, &outError] (const juce::String& msg)
+    {
+        outError = msg;
+        setError (msg);
+        unload();
+        return false;
+    };
 
     if (! binaryFile.existsAsFile())
-    {
-        outError = "Mach-O binary does not exist.";
-        return false;
-    }
+        return fail ("Mach-O binary does not exist.");
 
     juce::MemoryBlock fileData;
     if (! binaryFile.loadFileAsData (fileData) || fileData.getSize() < sizeof (mach_header_64))
-    {
-        outError = "Failed to read Mach-O file.";
-        return false;
-    }
+        return fail ("Failed to read Mach-O file.");
 
     const auto* base = static_cast<const uint8_t*> (fileData.getData());
     uint32_t magic = *reinterpret_cast<const uint32_t*> (base);
@@ -172,62 +292,45 @@ bool MachOUserLoader::loadBinary (const juce::File& binaryFile, juce::String& ou
         }
 
         if (! foundArm64 || sliceOffset + sliceSize > fileData.getSize())
-        {
-            outError = "No Apple Silicon (arm64) slice found in VST3 binary.";
-            return false;
-        }
+            return fail ("No Apple Silicon (arm64) slice found in VST3 binary.");
     }
 
-    // Initialize Unicorn in non-JIT TCI mode for ARM64
     uc_err err = uc_open (UC_ARCH_ARM64, UC_MODE_ARM, &uc);
     if (err != UC_ERR_OK)
-    {
-        outError = "Unicorn init failed: " + juce::String (uc_strerror (err));
-        return false;
-    }
+        return fail ("Unicorn init failed: " + juce::String (uc_strerror (err)));
 
-    // Allocate identity-mapped Heap, Stack, Exchange, and Trampoline regions (strictly RW, never PROT_EXEC)
-    auto allocAndMap = [this] (size_t sz, uint8_t*& outHostPtr) -> bool
+    auto mapRegion = [this] (size_t sz, uint8_t*& outHostPtr, uint32_t perms) -> bool
     {
         void* p = mmap (nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED)
             return false;
         outHostPtr = static_cast<uint8_t*> (p);
-        // FIX: Use UC_PROT_READ | UC_PROT_WRITE to avoid iOS W^X crashes
-        uc_err e = uc_mem_map_ptr (uc, reinterpret_cast<uint64_t> (outHostPtr), sz, UC_PROT_READ | UC_PROT_WRITE, outHostPtr);
+        uc_err e = uc_mem_map_ptr (uc, reinterpret_cast<uint64_t> (outHostPtr), sz, perms, outHostPtr);
         return e == UC_ERR_OK;
     };
 
-    if (! allocAndMap (arenaSize, arenaPtr)
-        || ! allocAndMap (stackSize, stackPtr)
-        || ! allocAndMap (exchangeSize, exchangePtr)
-        || ! allocAndMap (trampolineRegionSize, trampolinePtr))
-    {
-        outError = "Failed to map Unicorn memory regions.";
-        unload();
-        return false;
-    }
+    if (! mapRegion (arenaSize, arenaPtr, kGuestDataPerms)
+        || ! mapRegion (stackSize, stackPtr, kGuestDataPerms)
+        || ! mapRegion (exchangeSize, exchangePtr, kGuestDataPerms)
+        || ! mapRegion (trampolineRegionSize, trampolinePtr, kGuestCodePerms))
+        return fail ("Failed to map Unicorn memory regions.");
 
     // Fill trampoline region with ARM64 RET (0xd65f03c0) instructions
     auto* trampWords = reinterpret_cast<uint32_t*> (trampolinePtr);
     for (size_t i = 0; i < trampolineRegionSize / 4; ++i)
         trampWords[i] = 0xd65f03c0;
 
-    // Set initial stack pointer
     uint64_t spTop = reinterpret_cast<uint64_t> (stackPtr) + stackSize - 64;
     uc_reg_write (uc, UC_ARM64_REG_SP, &spTop);
 
-    // Enable FP/NEON in CPACR_EL1 so floating-point audio DSP instructions execute in Unicorn
+    // Enable FP/NEON
     uint64_t cpacr = (3ULL << 20);
     uc_reg_write (uc, UC_ARM64_REG_CPACR_EL1, &cpacr);
 
-    if (! parseAndMapMachO (base + sliceOffset, static_cast<size_t> (sliceSize), outError))
-    {
-        unload();
-        return false;
-    }
+    juce::String parseError;
+    if (! parseAndMapMachO (base + sliceOffset, static_cast<size_t> (sliceSize), parseError))
+        return fail (parseError);
 
-    // Register trampoline code hook and unmapped memory safety hook
     uint64_t trampStart = reinterpret_cast<uint64_t> (trampolinePtr);
     uint64_t trampEnd = trampStart + trampolineExitOffset - 1;
     uc_hook_add (uc, &codeHook, UC_HOOK_CODE, (void*) onCodeHook, this, trampStart, trampEnd);
@@ -235,7 +338,7 @@ bool MachOUserLoader::loadBinary (const juce::File& binaryFile, juce::String& ou
 
     loaded = true;
 
-    // Run C++ static initializers (__mod_init_func)
+    // Run C++ static initializers; failures are recorded in lastError
     for (uint64_t initFn : initFunctions)
     {
         if (initFn != 0)
@@ -294,7 +397,6 @@ bool MachOUserLoader::parseAndMapMachO (const uint8_t* slicePtr, size_t sliceSiz
         return false;
     }
 
-    // Calculate total contiguous virtual image size and identity-map into host memory
     uint64_t maxVmEnd = 0;
     for (const auto* seg : segCmds)
     {
@@ -314,12 +416,11 @@ bool MachOUserLoader::parseAndMapMachO (const uint8_t* slicePtr, size_t sliceSiz
     imageBase = reinterpret_cast<uint64_t> (imageMem);
     vmSlide = imageBase - minVmAddr;
 
-    // FIX: Use UC_PROT_READ | UC_PROT_WRITE to avoid iOS W^X crashes
-    uc_err err = uc_mem_map_ptr (uc, imageBase, totalImageSize, UC_PROT_READ | UC_PROT_WRITE, imageMem);
+    uc_err err = uc_mem_map_ptr (uc, imageBase, totalImageSize, kGuestCodePerms, imageMem);
     if (err != UC_ERR_OK)
     {
         munmap (imageMem, totalImageSize);
-        outError = "Unicorn failed to map Mach-O image.";
+        outError = "Unicorn failed to map Mach-O image: " + juce::String (uc_strerror (err));
         return false;
     }
     mappedSegments.push_back ({ static_cast<uint8_t*> (imageMem), imageBase, totalImageSize });
@@ -339,16 +440,22 @@ bool MachOUserLoader::parseAndMapMachO (const uint8_t* slicePtr, size_t sliceSiz
         if (seg->filesize > 0 && seg->fileoff + seg->filesize <= sliceSize)
             std::memcpy (reinterpret_cast<void*> (dstGuest), slicePtr + seg->fileoff, static_cast<size_t> (seg->filesize));
 
-        // Collect C++ static initializers (__mod_init_func)
+        // Remember interesting sections (init functions, thread-locals). Read them AFTER fixups.
         const auto* sects = reinterpret_cast<const section_64*> (reinterpret_cast<const uint8_t*> (seg) + sizeof (segment_command_64));
         for (uint32_t s = 0; s < seg->nsects; ++s)
         {
-            if ((sects[s].flags & SECTION_TYPE) == S_MOD_INIT_FUNC_POINTERS)
+            const uint32_t type = sects[s].flags & SECTION_TYPE;
+
+            if (type == S_MOD_INIT_FUNC_POINTERS)
+                initSections.push_back ({ sects[s].addr, sects[s].size, false });
+            else if (type == kSectInitFuncOffsets)
+                initSections.push_back ({ sects[s].addr, sects[s].size, true });
+            else if (type == S_THREAD_LOCAL_REGULAR || type == S_THREAD_LOCAL_ZEROFILL)
             {
-                size_t count = static_cast<size_t> (sects[s].size / sizeof (uint64_t));
-                const auto* ptrs = reinterpret_cast<const uint64_t*> (sects[s].addr + vmSlide);
-                for (size_t k = 0; k < count; ++k)
-                    initFunctions.push_back (ptrs[k]);
+                tlsStart = std::min<uint64_t> (tlsStart, sects[s].addr);
+                tlsEnd = std::max<uint64_t> (tlsEnd, sects[s].addr + sects[s].size);
+                if (type == S_THREAD_LOCAL_REGULAR)
+                    tlsRegularPieces.push_back ({ sects[s].addr, sects[s].size });
             }
         }
     }
@@ -372,7 +479,7 @@ bool MachOUserLoader::parseAndMapMachO (const uint8_t* slicePtr, size_t sliceSiz
         }
     }
 
-    // Apply Chained Fixups (Apple Silicon default) or Dyld Info rebases/binds
+    // Apply Chained Fixups or classic Dyld Info rebases/binds
     if (chainedFixupsCmd != nullptr && chainedFixupsCmd->dataoff + chainedFixupsCmd->datasize <= sliceSize)
     {
         processChainedFixups (slicePtr + chainedFixupsCmd->dataoff, chainedFixupsCmd->datasize, segGuestBases);
@@ -382,16 +489,40 @@ bool MachOUserLoader::parseAndMapMachO (const uint8_t* slicePtr, size_t sliceSiz
         if (dyldInfoCmd->rebase_size > 0 && dyldInfoCmd->rebase_off + dyldInfoCmd->rebase_size <= sliceSize)
             processDyldInfoRebases (slicePtr + dyldInfoCmd->rebase_off, dyldInfoCmd->rebase_size, segGuestBases);
         if (dyldInfoCmd->bind_size > 0 && dyldInfoCmd->bind_off + dyldInfoCmd->bind_size <= sliceSize)
-            processDyldInfoBinds (slicePtr + dyldInfoCmd->bind_off, dyldInfoCmd->bind_size, segGuestBases);
+            processDyldInfoBinds (slicePtr + dyldInfoCmd->bind_off, dyldInfoCmd->bind_size, segGuestBases, false);
         if (dyldInfoCmd->lazy_bind_size > 0 && dyldInfoCmd->lazy_bind_off + dyldInfoCmd->lazy_bind_size <= sliceSize)
-            processDyldInfoBinds (slicePtr + dyldInfoCmd->lazy_bind_off, dyldInfoCmd->lazy_bind_size, segGuestBases);
+            processDyldInfoBinds (slicePtr + dyldInfoCmd->lazy_bind_off, dyldInfoCmd->lazy_bind_size, segGuestBases, true);
     }
 
-    // Slide static initializer function pointers
-    for (auto& fn : initFunctions)
+    // Read static initializers now that pointers are fixed up
+    for (const auto& sec : initSections)
     {
-        if (fn != 0 && fn < imageBase)
-            fn += vmSlide;
+        if (sec.isOffsets)
+        {
+            const auto* offs = reinterpret_cast<const uint32_t*> (sec.addr + vmSlide);
+            for (size_t k = 0; k < sec.size / sizeof (uint32_t); ++k)
+                initFunctions.push_back (imageBase + offs[k]);
+        }
+        else
+        {
+            const auto* ptrs = reinterpret_cast<const uint64_t*> (sec.addr + vmSlide);
+            for (size_t k = 0; k < sec.size / sizeof (uint64_t); ++k)
+                if (ptrs[k] != 0)
+                    initFunctions.push_back (ptrs[k]);
+        }
+    }
+
+    // Build the thread-local storage block (single "thread")
+    if (tlsEnd > tlsStart && tlsStart != UINT64_MAX)
+    {
+        tlsBlock = guestAlloc (static_cast<size_t> (tlsEnd - tlsStart) + 64, 64);
+        if (tlsBlock != 0)
+        {
+            for (const auto& piece : tlsRegularPieces)
+                std::memcpy (reinterpret_cast<void*> (tlsBlock + (piece.addr - tlsStart)),
+                             reinterpret_cast<const void*> (piece.addr + vmSlide),
+                             static_cast<size_t> (piece.size));
+        }
     }
 
     return true;
@@ -404,8 +535,27 @@ void MachOUserLoader::processChainedFixups (const uint8_t* fixupsData, size_t fi
 
     const auto* hdr = reinterpret_cast<const LocalChainedFixupsHeader*> (fixupsData);
     const char* symPool = reinterpret_cast<const char*> (fixupsData + hdr->symbols_offset);
-    const auto* imports = reinterpret_cast<const LocalChainedImport*> (fixupsData + hdr->imports_offset);
     const auto* startsInImg = reinterpret_cast<const LocalChainedStartsInImage*> (fixupsData + hdr->starts_offset);
+
+    auto importName = [&] (uint32_t ordinal) -> std::string
+    {
+        if (ordinal >= hdr->imports_count)
+            return {};
+
+        const uint8_t* importsBase = fixupsData + hdr->imports_offset;
+        uint32_t nameOff = 0;
+
+        if (hdr->imports_format == 1)       // DYLD_CHAINED_IMPORT
+            nameOff = reinterpret_cast<const uint32_t*> (importsBase)[ordinal] >> 9;
+        else if (hdr->imports_format == 2)  // DYLD_CHAINED_IMPORT_ADDEND
+            nameOff = reinterpret_cast<const uint32_t*> (importsBase)[ordinal * 2] >> 9;
+        else if (hdr->imports_format == 3)  // DYLD_CHAINED_IMPORT_ADDEND64
+            nameOff = static_cast<uint32_t> (reinterpret_cast<const uint64_t*> (importsBase)[ordinal * 2] >> 32);
+        else
+            return {};
+
+        return std::string (symPool + nameOff);
+    };
 
     for (uint32_t segIdx = 0; segIdx < startsInImg->seg_count; ++segIdx)
     {
@@ -437,12 +587,9 @@ void MachOUserLoader::processChainedFixups (const uint8_t* fixupsData, size_t fi
 
                     if (isBind)
                     {
-                        uint32_t ordinal = static_cast<uint32_t> (raw & 0xFFFFFFULL);
-                        if (ordinal < hdr->imports_count)
-                        {
-                            std::string symName (symPool + imports[ordinal].name_offset);
-                            *slot = getOrCreateTrampoline (symName);
-                        }
+                        auto name = importName (static_cast<uint32_t> (raw & 0xFFFFFFULL));
+                        if (! name.empty())
+                            *slot = getOrCreateTrampoline (name);
                     }
                     else
                     {
@@ -455,19 +602,15 @@ void MachOUserLoader::processChainedFixups (const uint8_t* fixupsData, size_t fi
                 }
                 else
                 {
-                    // ARM64E authenticated or generic pointer
                     bool isAuth = ((raw >> 63) & 1ULL) != 0;
                     isBind = ((raw >> 62) & 1ULL) != 0;
                     nextStride = ((raw >> 51) & 0x7FFULL) * 8ULL;
 
                     if (isBind)
                     {
-                        uint32_t ordinal = static_cast<uint32_t> (raw & 0xFFFFULL);
-                        if (ordinal < hdr->imports_count)
-                        {
-                            std::string symName (symPool + imports[ordinal].name_offset);
-                            *slot = getOrCreateTrampoline (symName);
-                        }
+                        auto name = importName (static_cast<uint32_t> (raw & 0xFFFFULL));
+                        if (! name.empty())
+                            *slot = getOrCreateTrampoline (name);
                     }
                     else
                     {
@@ -490,6 +633,12 @@ void MachOUserLoader::processDyldInfoRebases (const uint8_t* start, size_t size,
     const uint8_t* end = start + size;
     uint8_t segIdx = 0;
     uint64_t segOffset = 0;
+
+    auto rebaseOne = [&]
+    {
+        if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
+            *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) += vmSlide;
+    };
 
     while (p < end)
     {
@@ -514,8 +663,7 @@ void MachOUserLoader::processDyldInfoRebases (const uint8_t* start, size_t size,
             case REBASE_OPCODE_DO_REBASE_IMM_TIMES:
                 for (uint8_t i = 0; i < imm; ++i)
                 {
-                    if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
-                        *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) += vmSlide;
+                    rebaseOne();
                     segOffset += sizeof (uint64_t);
                 }
                 break;
@@ -524,29 +672,44 @@ void MachOUserLoader::processDyldInfoRebases (const uint8_t* start, size_t size,
                 uint64_t count = readULEB128 (p, end);
                 for (uint64_t i = 0; i < count; ++i)
                 {
-                    if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
-                        *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) += vmSlide;
+                    rebaseOne();
                     segOffset += sizeof (uint64_t);
                 }
                 break;
             }
             case REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB:
-                if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
-                    *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) += vmSlide;
+                rebaseOne();
                 segOffset += sizeof (uint64_t) + readULEB128 (p, end);
                 break;
+            case REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB:
+            {
+                uint64_t count = readULEB128 (p, end);
+                uint64_t skip = readULEB128 (p, end);
+                for (uint64_t i = 0; i < count; ++i)
+                {
+                    rebaseOne();
+                    segOffset += sizeof (uint64_t) + skip;
+                }
+                break;
+            }
             default: break;
         }
     }
 }
 
-void MachOUserLoader::processDyldInfoBinds (const uint8_t* start, size_t size, const std::vector<uint64_t>& segGuestBases)
+void MachOUserLoader::processDyldInfoBinds (const uint8_t* start, size_t size, const std::vector<uint64_t>& segGuestBases, bool isLazy)
 {
     const uint8_t* p = start;
     const uint8_t* end = start + size;
     uint8_t segIdx = 0;
     uint64_t segOffset = 0;
     std::string symbolName;
+
+    auto bindOne = [&]
+    {
+        if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0 && ! symbolName.empty())
+            *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) = getOrCreateTrampoline (symbolName);
+    };
 
     while (p < end)
     {
@@ -556,7 +719,10 @@ void MachOUserLoader::processDyldInfoBinds (const uint8_t* start, size_t size, c
 
         switch (opcode)
         {
-            case BIND_OPCODE_DONE: return;
+            case BIND_OPCODE_DONE:
+                if (isLazy)
+                    break; // lazy bind streams have a DONE after every entry
+                return;
             case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: break;
             case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: (void) readULEB128 (p, end); break;
             case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM: break;
@@ -574,18 +740,15 @@ void MachOUserLoader::processDyldInfoBinds (const uint8_t* start, size_t size, c
                 segOffset += readULEB128 (p, end);
                 break;
             case BIND_OPCODE_DO_BIND:
-                if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
-                    *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) = getOrCreateTrampoline (symbolName);
+                bindOne();
                 segOffset += sizeof (uint64_t);
                 break;
             case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
-                if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
-                    *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) = getOrCreateTrampoline (symbolName);
+                bindOne();
                 segOffset += sizeof (uint64_t) + readULEB128 (p, end);
                 break;
             case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
-                if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
-                    *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) = getOrCreateTrampoline (symbolName);
+                bindOne();
                 segOffset += sizeof (uint64_t) + imm * sizeof (uint64_t);
                 break;
             case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
@@ -594,8 +757,7 @@ void MachOUserLoader::processDyldInfoBinds (const uint8_t* start, size_t size, c
                 uint64_t skip = readULEB128 (p, end);
                 for (uint64_t i = 0; i < count; ++i)
                 {
-                    if (segIdx < segGuestBases.size() && segGuestBases[segIdx] != 0)
-                        *reinterpret_cast<uint64_t*> (segGuestBases[segIdx] + segOffset) = getOrCreateTrampoline (symbolName);
+                    bindOne();
                     segOffset += sizeof (uint64_t) + skip;
                 }
                 break;
@@ -612,13 +774,249 @@ uint64_t MachOUserLoader::getOrCreateTrampoline (const std::string& symbolName)
         return it->second;
 
     uint32_t idx = static_cast<uint32_t> (trampolineIndexToName.size());
-    if ((idx + 1) * 8 >= trampolineExitOffset)
+    if ((idx + 1) * 8ULL >= trampolineExitOffset)
+    {
+        setError ("Too many imported symbols for the trampoline region.");
         return reinterpret_cast<uint64_t> (trampolinePtr);
+    }
 
     trampolineIndexToName.push_back (symbolName);
+    trampolineHandlers.push_back (makeHandler (symbolName));
     uint64_t addr = reinterpret_cast<uint64_t> (trampolinePtr) + static_cast<uint64_t> (idx) * 8ULL;
     importTrampolines[symbolName] = addr;
     return addr;
+}
+
+MachOUserLoader::Handler MachOUserLoader::makeHandler (const std::string& n)
+{
+    // ---- math ----
+    const auto& mt = mathTable();
+    if (auto it = mt.find (n); it != mt.end())
+    {
+        const MathEntry e = it->second;
+        if (e.d1) return [e] (CallRegs& r) { r.retD0 = e.d1 (r.d[0]); r.writeD0 = true; };
+        if (e.d2) return [e] (CallRegs& r) { r.retD0 = e.d2 (r.d[0], r.d[1]); r.writeD0 = true; };
+        if (e.f1) return [e] (CallRegs& r) { r.retD0 = packFloat (e.f1 (lowFloat (r.d[0]))); r.writeD0 = true; };
+        if (e.f2) return [e] (CallRegs& r) { r.retD0 = packFloat (e.f2 (lowFloat (r.d[0]), lowFloat (r.d[1]))); r.writeD0 = true; };
+    }
+
+    auto is = [&n] (std::initializer_list<const char*> names)
+    {
+        for (const char* s : names)
+            if (n == s)
+                return true;
+        return false;
+    };
+
+    if (is ({ "___sincos_stret" }))
+        return [] (CallRegs& r) { r.retD0 = std::sin (r.d[0]); r.retD1 = std::cos (r.d[0]); r.writeD0 = r.writeD1 = true; };
+
+    if (is ({ "___sincosf_stret" }))
+        return [] (CallRegs& r)
+        {
+            float a = lowFloat (r.d[0]);
+            r.retD0 = packFloat (std::sin (a));
+            r.retD1 = packFloat (std::cos (a));
+            r.writeD0 = r.writeD1 = true;
+        };
+
+    // ---- memory allocation (C and C++ operators; note the extra leading underscore on mangled names) ----
+    if (is ({ "_malloc", "__Znwm", "__Znam", "__ZnwmRKSt9nothrow_t", "__ZnamRKSt9nothrow_t", "_valloc" }))
+        return [this] (CallRegs& r) { r.retX0 = guestAlloc (static_cast<size_t> (r.x[0])); };
+
+    if (is ({ "__ZnwmSt11align_val_t", "__ZnamSt11align_val_t" }))
+        return [this] (CallRegs& r) { r.retX0 = guestAlloc (static_cast<size_t> (r.x[0]), static_cast<size_t> (std::max<uint64_t> (16, r.x[1]))); };
+
+    if (is ({ "_calloc" }))
+        return [this] (CallRegs& r) { r.retX0 = guestAlloc (static_cast<size_t> (r.x[0] * r.x[1])); };
+
+    if (is ({ "_aligned_alloc" }))
+        return [this] (CallRegs& r) { r.retX0 = guestAlloc (static_cast<size_t> (r.x[1]), static_cast<size_t> (std::max<uint64_t> (16, r.x[0]))); };
+
+    if (is ({ "_posix_memalign" }))
+        return [this] (CallRegs& r)
+        {
+            uint64_t p = guestAlloc (static_cast<size_t> (r.x[2]), static_cast<size_t> (std::max<uint64_t> (16, r.x[1])));
+            if (r.x[0] != 0)
+                *reinterpret_cast<uint64_t*> (r.x[0]) = p;
+            r.retX0 = (p != 0) ? 0 : 12;
+        };
+
+    if (is ({ "_realloc" }))
+        return [this] (CallRegs& r)
+        {
+            const uint64_t oldPtr = r.x[0];
+            const size_t newSize = static_cast<size_t> (r.x[1]);
+            uint64_t p = guestAlloc (newSize);
+            if (p != 0 && oldPtr != 0)
+            {
+                const size_t oldSize = static_cast<size_t> (*(reinterpret_cast<const uint64_t*> (oldPtr) - 1));
+                std::memcpy (reinterpret_cast<void*> (p), reinterpret_cast<const void*> (oldPtr), std::min (oldSize, newSize));
+            }
+            r.retX0 = p;
+        };
+
+    if (is ({ "_malloc_size" }))
+        return [] (CallRegs& r) { r.retX0 = (r.x[0] != 0) ? *(reinterpret_cast<const uint64_t*> (r.x[0]) - 1) : 0; };
+
+    if (is ({ "_free", "__ZdlPv", "__ZdaPv", "__ZdlPvm", "__ZdaPvm",
+              "__ZdlPvSt11align_val_t", "__ZdaPvSt11align_val_t",
+              "__ZdlPvmSt11align_val_t", "__ZdaPvmSt11align_val_t" }))
+        return [this] (CallRegs& r) { guestFree (r.x[0]); };
+
+    // ---- memory / string ----
+    if (is ({ "_memcpy", "_memmove", "___memcpy_chk", "___memmove_chk" }))
+        return [] (CallRegs& r)
+        {
+            std::memmove (reinterpret_cast<void*> (r.x[0]), reinterpret_cast<const void*> (r.x[1]), static_cast<size_t> (r.x[2]));
+            r.retX0 = r.x[0];
+        };
+
+    if (is ({ "_memset", "___memset_chk" }))
+        return [] (CallRegs& r)
+        {
+            std::memset (reinterpret_cast<void*> (r.x[0]), static_cast<int> (r.x[1]), static_cast<size_t> (r.x[2]));
+            r.retX0 = r.x[0];
+        };
+
+    if (is ({ "_bzero" }))
+        return [] (CallRegs& r) { std::memset (reinterpret_cast<void*> (r.x[0]), 0, static_cast<size_t> (r.x[1])); };
+
+    if (is ({ "_memcmp" }))
+        return [] (CallRegs& r)
+        {
+            r.retX0 = static_cast<uint64_t> (static_cast<int64_t> (std::memcmp (reinterpret_cast<const void*> (r.x[0]),
+                                                                                  reinterpret_cast<const void*> (r.x[1]),
+                                                                                  static_cast<size_t> (r.x[2]))));
+        };
+
+    if (is ({ "_strlen" }))
+        return [] (CallRegs& r) { r.retX0 = std::strlen (reinterpret_cast<const char*> (r.x[0])); };
+
+    if (is ({ "_strcmp" }))
+        return [] (CallRegs& r)
+        {
+            r.retX0 = static_cast<uint64_t> (static_cast<int64_t> (std::strcmp (reinterpret_cast<const char*> (r.x[0]),
+                                                                                  reinterpret_cast<const char*> (r.x[1]))));
+        };
+
+    if (is ({ "_strncmp" }))
+        return [] (CallRegs& r)
+        {
+            r.retX0 = static_cast<uint64_t> (static_cast<int64_t> (std::strncmp (reinterpret_cast<const char*> (r.x[0]),
+                                                                                   reinterpret_cast<const char*> (r.x[1]),
+                                                                                   static_cast<size_t> (r.x[2]))));
+        };
+
+    if (is ({ "_strcpy" }))
+        return [] (CallRegs& r)
+        {
+            std::strcpy (reinterpret_cast<char*> (r.x[0]), reinterpret_cast<const char*> (r.x[1]));
+            r.retX0 = r.x[0];
+        };
+
+    if (is ({ "_strncpy" }))
+        return [] (CallRegs& r)
+        {
+            std::strncpy (reinterpret_cast<char*> (r.x[0]), reinterpret_cast<const char*> (r.x[1]), static_cast<size_t> (r.x[2]));
+            r.retX0 = r.x[0];
+        };
+
+    if (is ({ "_strchr" }))
+        return [] (CallRegs& r) { r.retX0 = reinterpret_cast<uint64_t> (std::strchr (reinterpret_cast<const char*> (r.x[0]), static_cast<int> (r.x[1]))); };
+
+    if (is ({ "_strrchr" }))
+        return [] (CallRegs& r) { r.retX0 = reinterpret_cast<uint64_t> (std::strrchr (reinterpret_cast<const char*> (r.x[0]), static_cast<int> (r.x[1]))); };
+
+    // ---- C++ runtime ----
+    if (is ({ "___cxa_guard_acquire" }))
+        return [] (CallRegs& r) { r.retX0 = (*reinterpret_cast<const uint64_t*> (r.x[0]) == 0) ? 1 : 0; };
+
+    if (is ({ "___cxa_guard_release" }))
+        return [] (CallRegs& r) { *reinterpret_cast<uint64_t*> (r.x[0]) = 1; };
+
+    if (is ({ "___cxa_guard_abort", "___cxa_atexit", "_atexit", "___cxa_thread_atexit", "___cxa_finalize" }))
+        return [] (CallRegs& r) { r.retX0 = 0; };
+
+    // Things that must never silently continue: stop emulation and report
+    if (is ({ "_abort", "___stack_chk_fail", "___cxa_pure_virtual", "___cxa_throw", "___cxa_rethrow",
+              "_exit", "__exit", "___assert_rtn" }))
+        return [this, n] (CallRegs&)
+        {
+            setError ("Guest called " + juce::String (n) + " (plugin aborted or threw an exception)");
+            stoppedByHost = true;
+            if (uc != nullptr)
+                uc_emu_stop (uc);
+        };
+
+    // ---- thread-local variables ----
+    if (is ({ "__tlv_bootstrap", "_tlv_get_addr" }))
+        return [this] (CallRegs& r)
+        {
+            uint64_t offset = 0;
+            if (r.x[0] != 0)
+                offset = *reinterpret_cast<const uint64_t*> (r.x[0] + 16); // TLV descriptor: thunk, key, offset
+            r.retX0 = tlsBlock + offset;
+        };
+
+    // ---- threading: single-threaded emulation, so locks are no-ops ----
+    if (is ({ "_pthread_mutex_lock", "_pthread_mutex_unlock", "_pthread_mutex_trylock", "_pthread_mutex_init",
+              "_pthread_mutex_destroy", "_pthread_mutexattr_init", "_pthread_mutexattr_settype",
+              "_pthread_mutexattr_destroy", "_pthread_cond_init", "_pthread_cond_destroy",
+              "_pthread_cond_signal", "_pthread_cond_broadcast", "_pthread_rwlock_init",
+              "_pthread_rwlock_rdlock", "_pthread_rwlock_wrlock", "_pthread_rwlock_unlock",
+              "_pthread_rwlock_destroy", "_os_unfair_lock_lock", "_os_unfair_lock_unlock" }))
+        return [] (CallRegs& r) { r.retX0 = 0; };
+
+    if (is ({ "_pthread_self" }))
+        return [] (CallRegs& r) { r.retX0 = 1; };
+
+    if (is ({ "_pthread_main_np" }))
+        return [] (CallRegs& r) { r.retX0 = 1; };
+
+    if (is ({ "_pthread_key_create" }))
+        return [this] (CallRegs& r)
+        {
+            if (r.x[0] != 0)
+                *reinterpret_cast<uint64_t*> (r.x[0]) = nextPthreadKey++;
+            r.retX0 = 0;
+        };
+
+    if (is ({ "_pthread_getspecific" }))
+        return [this] (CallRegs& r)
+        {
+            auto it = pthreadValues.find (r.x[0]);
+            r.retX0 = (it != pthreadValues.end()) ? it->second : 0;
+        };
+
+    if (is ({ "_pthread_setspecific" }))
+        return [this] (CallRegs& r) { pthreadValues[r.x[0]] = r.x[1]; r.retX0 = 0; };
+
+    // Takes a guest callback, which we cannot run from here yet: report it clearly
+    if (is ({ "_pthread_once" }))
+        return [this] (CallRegs& r) { noteUnresolved ("_pthread_once (init routine NOT run)"); r.retX0 = 0; };
+
+    // ---- a small allow-list of host functions that are safe to call directly ----
+    static const std::unordered_set<std::string> nativeOk {
+        "mach_absolute_time", "mach_timebase_info", "gettimeofday", "clock_gettime", "time",
+        "strtol", "strtoul", "atoi", "toupper", "tolower", "abs", "labs", "getenv",
+        "arc4random", "rand", "srand", "strcasecmp", "strncasecmp", "strstr", "strcat", "strncat"
+    };
+
+    const std::string raw = (! n.empty() && n[0] == '_') ? n.substr (1) : n;
+    if (nativeOk.count (raw) != 0)
+    {
+        if (void* fn = dlsym (RTLD_DEFAULT, raw.c_str()))
+        {
+            return [fn] (CallRegs& r)
+            {
+                using Fn6 = uint64_t (*) (uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+                r.retX0 = reinterpret_cast<Fn6> (fn) (r.x[0], r.x[1], r.x[2], r.x[3], r.x[4], r.x[5]);
+            };
+        }
+    }
+
+    return {}; // not implemented: reported when the guest actually calls it
 }
 
 uint64_t MachOUserLoader::findExportedSymbol (const juce::String& name) const
@@ -634,18 +1032,30 @@ uint64_t MachOUserLoader::findExportedSymbol (const juce::String& name) const
 
 uint64_t MachOUserLoader::guestAlloc (size_t size, size_t alignment)
 {
-    size_t alignedOff = static_cast<size_t> (alignUp (arenaOffset, alignment));
-    if (alignedOff + size > arenaSize)
+    if (arenaPtr == nullptr)
         return 0;
-    uint64_t ptr = reinterpret_cast<uint64_t> (arenaPtr) + alignedOff;
-    arenaOffset = alignedOff + size;
-    std::memset (reinterpret_cast<void*> (ptr), 0, size);
+
+    if (alignment < 16)
+        alignment = 16;
+
+    // 16 bytes in front of every block hold its size (used by realloc)
+    size_t start = static_cast<size_t> (alignUp (arenaOffset + 16, alignment));
+    if (start + size > arenaSize)
+    {
+        setError ("Guest memory arena exhausted (asked for " + juce::String (static_cast<juce::int64> (size)) + " bytes).");
+        return 0;
+    }
+
+    uint64_t ptr = reinterpret_cast<uint64_t> (arenaPtr) + start;
+    *(reinterpret_cast<uint64_t*> (ptr) - 1) = size;
+    arenaOffset = start + size;
+    // No memset: the arena is fresh zeroed memory and blocks are never reused.
     return ptr;
 }
 
 void MachOUserLoader::guestFree (uint64_t)
 {
-    // Arena-backed allocations freed on plugin unload
+    // Arena-backed allocations are released on unload
 }
 
 uint8_t* MachOUserLoader::getExchangeBuffer (size_t requiredBytes)
@@ -663,6 +1073,7 @@ uint64_t MachOUserLoader::callGuestFunction (uint64_t funcAddr,
         return 0;
 
     std::lock_guard<std::mutex> lock (execMutex);
+    stoppedByHost = false;
 
     uint64_t exitSentinel = reinterpret_cast<uint64_t> (trampolinePtr) + trampolineExitOffset;
     uint64_t prevLR = 0, prevPC = 0;
@@ -677,7 +1088,29 @@ uint64_t MachOUserLoader::callGuestFunction (uint64_t funcAddr,
     uc_reg_write (uc, UC_ARM64_REG_X5, &a5);
     uc_reg_write (uc, UC_ARM64_REG_LR, &exitSentinel);
 
-    uc_emu_start (uc, funcAddr, exitSentinel, 0, 0);
+    const juce::uint32 startMs = juce::Time::getMillisecondCounter();
+    const uint64_t timeoutMicros = 8ULL * 1000ULL * 1000ULL; // never hang the app longer than 8 s
+
+    uc_err e = uc_emu_start (uc, funcAddr, exitSentinel, timeoutMicros, 0);
+
+    uint64_t pc = 0;
+    uc_reg_read (uc, UC_ARM64_REG_PC, &pc);
+
+    if (e != UC_ERR_OK)
+    {
+        juce::String msg = "Guest stopped: " + juce::String (uc_strerror (e))
+                           + " at pc=" + hexStr (pc) + " (vm " + hexStr (pc - vmSlide) + ")"
+                           + ", function vm " + hexStr (funcAddr - vmSlide);
+        if (! lastImportCalled.empty())
+            msg << ", last import called: " << juce::String (lastImportCalled);
+        if (firstAutoMapAddr != 0)
+            msg << ", first bad address auto-mapped: " << hexStr (firstAutoMapAddr);
+        setError (msg);
+    }
+    else if (! stoppedByHost && (juce::Time::getMillisecondCounter() - startMs) >= 7500)
+    {
+        setError ("Guest call timed out (8 s) at pc=" + hexStr (pc) + " (vm " + hexStr (pc - vmSlide) + ")");
+    }
 
     uint64_t retVal = 0;
     uc_reg_read (uc, UC_ARM64_REG_X0, &retVal);
@@ -700,106 +1133,55 @@ void MachOUserLoader::onCodeHook (uc_engine*, uint64_t address, uint32_t, void* 
 bool MachOUserLoader::onUnmappedMemHook (uc_engine* engine, uc_mem_type, uint64_t address, int, int64_t, void* userData)
 {
     auto* self = static_cast<MachOUserLoader*> (userData);
-    // Reject obvious null/low pointer dereferences
+
+    // Null / low pointer dereference: a real bug in the guest, let it fail
     if (address < 0x10000)
         return false;
 
     uint64_t pageBase = address & ~4095ULL;
-    // Map only if it sits within our known process stack/heap safely or allow read-zero fallback
     void* zeroPage = mmap (nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (zeroPage == MAP_FAILED)
         return false;
-    // FIX: Use UC_PROT_READ | UC_PROT_WRITE to avoid iOS W^X crashes
-    uc_mem_map_ptr (engine, pageBase, 4096, UC_PROT_READ | UC_PROT_WRITE, zeroPage);
+
+    if (uc_mem_map_ptr (engine, pageBase, 4096, kGuestDataPerms, zeroPage) != UC_ERR_OK)
+    {
+        munmap (zeroPage, 4096);
+        return false;
+    }
+
+    if (self->firstAutoMapAddr == 0)
+        self->firstAutoMapAddr = address;
+
     self->mappedSegments.push_back ({ static_cast<uint8_t*> (zeroPage), pageBase, 4096 });
     return true;
 }
 
 void MachOUserLoader::dispatchTrampoline (uint32_t index)
 {
-    if (index >= trampolineIndexToName.size())
+    if (index >= trampolineIndexToName.size() || index >= trampolineHandlers.size())
         return;
 
     const std::string& sym = trampolineIndexToName[index];
-    uint64_t x[8] = {};
-    double d[4] = {};
-    uc_reg_read (uc, UC_ARM64_REG_X0, &x[0]);
-    uc_reg_read (uc, UC_ARM64_REG_X1, &x[1]);
-    uc_reg_read (uc, UC_ARM64_REG_X2, &x[2]);
-    uc_reg_read (uc, UC_ARM64_REG_X3, &x[3]);
-    uc_reg_read (uc, UC_ARM64_REG_X4, &x[4]);
-    uc_reg_read (uc, UC_ARM64_REG_X5, &x[5]);
-    uc_reg_read (uc, UC_ARM64_REG_D0, &d[0]);
-    uc_reg_read (uc, UC_ARM64_REG_D1, &d[1]);
+    lastImportCalled = sym;
 
-    uint64_t retX0 = 0;
-    double retD0 = 0.0;
-    bool writeD0 = false;
+    static const int xRegs[8] = { UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                                  UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7 };
 
-    if (sym == "_malloc" || sym == "_Znwm" || sym == "_Znam")
-        retX0 = guestAlloc (static_cast<size_t> (x[0]));
-    else if (sym == "_calloc")
-        retX0 = guestAlloc (static_cast<size_t> (x[0] * x[1]));
-    else if (sym == "_realloc")
-    {
-        uint64_t newPtr = guestAlloc (static_cast<size_t> (x[1]));
-        if (newPtr && x[0])
-            std::memcpy (reinterpret_cast<void*> (newPtr), reinterpret_cast<const void*> (x[0]), static_cast<size_t> (x[1]));
-        retX0 = newPtr;
-    }
-    else if (sym == "_free" || sym == "_ZdlPv" || sym == "_ZdaPv")
-        guestFree (x[0]);
-    else if (sym == "_memcpy" || sym == "_memmove")
-        retX0 = reinterpret_cast<uint64_t> (std::memmove (reinterpret_cast<void*> (x[0]), reinterpret_cast<const void*> (x[1]), static_cast<size_t> (x[2])));
-    else if (sym == "_memset")
-        retX0 = reinterpret_cast<uint64_t> (std::memset (reinterpret_cast<void*> (x[0]), static_cast<int> (x[1]), static_cast<size_t> (x[2])));
-    else if (sym == "_bzero")
-        std::memset (reinterpret_cast<void*> (x[0]), 0, static_cast<size_t> (x[1]));
-    else if (sym == "_strlen")
-        retX0 = std::strlen (reinterpret_cast<const char*> (x[0]));
-    else if (sym == "_strcmp")
-        retX0 = static_cast<uint64_t> (static_cast<int64_t> (std::strcmp (reinterpret_cast<const char*> (x[0]), reinterpret_cast<const char*> (x[1]))));
-    else if (sym == "_sin")   { retD0 = std::sin (d[0]); writeD0 = true; }
-    else if (sym == "_cos")   { retD0 = std::cos (d[0]); writeD0 = true; }
-    else if (sym == "_exp")   { retD0 = std::exp (d[0]); writeD0 = true; }
-    else if (sym == "_log")   { retD0 = std::log (d[0]); writeD0 = true; }
-    else if (sym == "_pow")   { retD0 = std::pow (d[0], d[1]); writeD0 = true; }
-    else if (sym == "_sqrt")  { retD0 = std::sqrt (d[0]); writeD0 = true; }
-    else if (sym == "_tanh")  { retD0 = std::tanh (d[0]); writeD0 = true; }
-    else if (sym == "_sinf")  { float f; std::memcpy (&f, &d[0], 4); f = std::sinf (f); std::memcpy (&retD0, &f, 4); writeD0 = true; }
-    else if (sym == "_cosf")  { float f; std::memcpy (&f, &d[0], 4); f = std::cosf (f); std::memcpy (&retD0, &f, 4); writeD0 = true; }
-    else if (sym == "_expf")  { float f; std::memcpy (&f, &d[0], 4); f = std::expf (f); std::memcpy (&retD0, &f, 4); writeD0 = true; }
-    else if (sym == "_logf")  { float f; std::memcpy (&f, &d[0], 4); f = std::logf (f); std::memcpy (&retD0, &f, 4); writeD0 = true; }
-    else if (sym == "_powf")  { float f1, f2; std::memcpy (&f1, &d[0], 4); std::memcpy (&f2, &d[1], 4); f1 = std::powf (f1, f2); std::memcpy (&retD0, &f1, 4); writeD0 = true; }
-    else if (sym == "___cxa_guard_acquire")
-    {
-        auto* guard = reinterpret_cast<uint64_t*> (x[0]);
-        retX0 = (*guard == 0) ? 1 : 0;
-    }
-    else if (sym == "___cxa_guard_release")
-    {
-        auto* guard = reinterpret_cast<uint64_t*> (x[0]);
-        *guard = 1;
-    }
-    else if (sym == "_pthread_mutex_lock" || sym == "_pthread_mutex_unlock" || sym == "_pthread_mutex_init" || sym == "_pthread_mutex_destroy")
-    {
-        retX0 = 0;
-    }
+    CallRegs r;
+    for (int i = 0; i < 8; ++i)
+        uc_reg_read (uc, xRegs[i], &r.x[i]);
+    uc_reg_read (uc, UC_ARM64_REG_D0, &r.d[0]);
+    uc_reg_read (uc, UC_ARM64_REG_D1, &r.d[1]);
+
+    const auto& handler = trampolineHandlers[index];
+    if (handler)
+        handler (r);
     else
-    {
-        // Try native iOS system dlsym (skipping AppKit/Cocoa desktop symbols)
-        std::string rawName = (! sym.empty() && sym[0] == '_') ? sym.substr (1) : sym;
-        if (rawName.rfind ("NS", 0) != 0 && rawName.rfind ("OBJC_CLASS_$_NS", 0) != 0)
-        {
-            if (void* fn = dlsym (RTLD_DEFAULT, rawName.c_str()))
-            {
-                using Fn6 = uint64_t (*) (uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-                retX0 = reinterpret_cast<Fn6> (fn) (x[0], x[1], x[2], x[3], x[4], x[5]);
-            }
-        }
-    }
+        noteUnresolved (sym); // returns 0
 
-    uc_reg_write (uc, UC_ARM64_REG_X0, &retX0);
-    if (writeD0)
-        uc_reg_write (uc, UC_ARM64_REG_D0, &retD0);
+    uc_reg_write (uc, UC_ARM64_REG_X0, &r.retX0);
+    if (r.writeD0)
+        uc_reg_write (uc, UC_ARM64_REG_D0, &r.retD0);
+    if (r.writeD1)
+        uc_reg_write (uc, UC_ARM64_REG_D1, &r.retD1);
 }
