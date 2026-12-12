@@ -1,0 +1,43 @@
+name: Extract VST3 from DMG
+
+on:
+  workflow_dispatch:
+
+jobs:
+  extract:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract .vst3 from every dmg in dmg/
+        shell: bash
+        run: |
+          shopt -s nullglob
+          mkdir -p out
+          for dmg in dmg/*.dmg; do
+            echo "== $dmg"
+            mp=$(mktemp -d)
+            work=$(mktemp -d)
+            yes | hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mp"
+
+            # plugin bundles sitting directly in the dmg
+            find "$mp" -maxdepth 4 -name "*.vst3" -exec cp -R {} "$work"/ \;
+
+            # installer packages: expand without installing
+            find "$mp" -maxdepth 4 -name "*.pkg" | while read -r pkg; do
+              pkgutil --expand-full "$pkg" "$work/expanded_$(basename "$pkg")"
+            done
+
+            hdiutil detach "$mp" -quiet || true
+
+            find "$work" -name "*.vst3" -type d | while read -r b; do
+              name=$(basename "$b" .vst3)
+              (cd "$(dirname "$b")" && zip -r -y "$GITHUB_WORKSPACE/out/$name.vst3.zip" "$(basename "$b")")
+            done
+          done
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vst3-zips
+          path: out/*.zip
