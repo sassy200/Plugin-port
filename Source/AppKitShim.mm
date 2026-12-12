@@ -294,9 +294,10 @@ extern "C" void PresentiOSZipDocumentPicker(void* nativeViewHandle, ZipPickerCal
         delegate.userData = userData;
         gActiveZipPickerDelegate = delegate;
 
-        // asCopy:YES copies the zip into the container's tmp directory with full read access
+        // Let any file be tapped (the editor checks it is a real ZIP).
+        // asCopy:YES copies it into the container's tmp directory with full read access
         UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc]
-            initForOpeningContentTypes:@[UTTypeZIP] asCopy:YES];
+            initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
         picker.delegate = delegate;
         picker.allowsMultipleSelection = NO;
         picker.modalPresentationStyle = UIModalPresentationFormSheet;
