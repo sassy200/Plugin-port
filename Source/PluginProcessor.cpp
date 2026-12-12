@@ -10,7 +10,6 @@ OpenVSTHostProcessor::OpenVSTHostProcessor()
                       .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 {
     formatManager.addDefaultFormats();
-    patchAllImportedVST3Binaries();
     scanAvailablePlugins();
 }
 
@@ -24,7 +23,6 @@ void OpenVSTHostProcessor::prepareToPlay (double sampleRate, int samplesPerBlock
 {
     currentSampleRate = sampleRate;
     currentBlockSize = samplesPerBlock;
-
     const juce::ScopedLock sl (pluginLock);
     if (hostedPlugin != nullptr)
         hostedPlugin->prepareToPlay (sampleRate, samplesPerBlock);
@@ -46,7 +44,6 @@ bool OpenVSTHostProcessor::isBusesLayoutSupported (const BusesLayout& layouts) c
 void OpenVSTHostProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
-
     const juce::ScopedTryLock sl (pluginLock);
     if (sl.isLocked() && hostedPlugin != nullptr)
     {
@@ -59,29 +56,35 @@ void OpenVSTHostProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce:
     }
 }
 
-bool OpenVSTHostProcessor::patchMachOBinaryToiOS (const juce::File& binaryFile) const
+bool OpenVSTHostProcessor::validateMachOBinaryForiOS (const juce::File& binaryFile, juce::String& outReason) const
 {
     if (! binaryFile.existsAsFile())
+    {
+        outReason = "Executable missing";
         return false;
+    }
 
     juce::MemoryBlock data;
     if (! binaryFile.loadFileAsData (data) || data.getSize() < sizeof (mach_header_64))
+    {
+        outReason = "Invalid Mach-O header";
         return false;
+    }
 
-    auto* base = static_cast<uint8_t*> (data.getData());
-    uint32_t magic = *reinterpret_cast<uint32_t*> (base);
+    const auto* base = static_cast<const uint8_t*> (data.getData());
+    uint32_t magic = *reinterpret_cast<const uint32_t*> (base);
     uint64_t sliceOffset = 0;
     uint64_t sliceSize = data.getSize();
 
     if (magic == FAT_CIGAM || magic == FAT_MAGIC)
     {
         bool swap = (magic == FAT_CIGAM);
-        auto* fatHeader = reinterpret_cast<fat_header*> (base);
+        const auto* fatHeader = reinterpret_cast<const fat_header*> (base);
         uint32_t nfat = swap ? OSSwapInt32 (fatHeader->nfat_arch) : fatHeader->nfat_arch;
-        auto* archs = reinterpret_cast<fat_arch*> (base + sizeof (fat_header));
-
+        const auto* archs = reinterpret_cast<const fat_arch*> (base + sizeof (fat_header));
         bool foundArm64 = false;
-        for (uint32_t i = 0; i < nfat; ++i)
+
+        for (uint32_t i = 0; i < nfat && (sizeof (fat_header) + (i + 1) * sizeof (fat_arch)) <= data.getSize(); ++i)
         {
             cpu_type_t cpu = swap ? OSSwapInt32 (archs[i].cputype) : archs[i].cputype;
             if (cpu == CPU_TYPE_ARM64)
@@ -92,66 +95,119 @@ bool OpenVSTHostProcessor::patchMachOBinaryToiOS (const juce::File& binaryFile) 
                 break;
             }
         }
+
         if (! foundArm64 || sliceOffset + sliceSize > data.getSize())
+        {
+            outReason = "No arm64 slice";
             return false;
+        }
     }
 
-    auto* slicePtr = base + sliceOffset;
-    auto* header = reinterpret_cast<mach_header_64*> (slicePtr);
+    const auto* slicePtr = base + sliceOffset;
+    const auto* header = reinterpret_cast<const mach_header_64*> (slicePtr);
     if (header->magic != MH_MAGIC_64 || header->cputype != CPU_TYPE_ARM64)
+    {
+        outReason = "Not arm64 Mach-O";
         return false;
+    }
 
-    bool modified = false;
-    uint8_t* cmdPtr = slicePtr + sizeof (mach_header_64);
+    bool hasIosPlatform = false;
+    bool hasCodeSignature = false;
+    const uint8_t* cmdPtr = slicePtr + sizeof (mach_header_64);
 
     for (uint32_t i = 0; i < header->ncmds; ++i)
     {
-        auto* lc = reinterpret_cast<load_command*> (cmdPtr);
-        if (lc->cmd == LC_BUILD_VERSION)
+        if (cmdPtr + sizeof (load_command) > slicePtr + sliceSize)
+            break;
+
+        const auto* lc = reinterpret_cast<const load_command*> (cmdPtr);
+        if (lc->cmdsize < sizeof (load_command) || cmdPtr + lc->cmdsize > slicePtr + sliceSize)
+            break;
+
+        if (lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof (build_version_command))
         {
-            auto* bv = reinterpret_cast<build_version_command*> (cmdPtr);
-            if (bv->platform == PLATFORM_MACOS)
+            const auto* bv = reinterpret_cast<const build_version_command*> (cmdPtr);
+            if (bv->platform == PLATFORM_IOS)
+                hasIosPlatform = true;
+            else if (bv->platform == PLATFORM_MACOS)
             {
-                bv->platform = PLATFORM_IOS;
-                bv->minos = (15 << 16);
-                bv->sdk = (15 << 16);
-                modified = true;
+                outReason = "Unpatched macOS Mach-O (run patch_vst3_macho.sh on Mac first)";
+                return false;
             }
         }
+        else if (lc->cmd == LC_VERSION_MIN_IPHONEOS)
+        {
+            hasIosPlatform = true;
+        }
+        else if (lc->cmd == LC_CODE_SIGNATURE)
+        {
+            hasCodeSignature = true;
+        }
+        else if (lc->cmd == LC_LOAD_DYLIB && lc->cmdsize >= sizeof (dylib_command))
+        {
+            const auto* dc = reinterpret_cast<const dylib_command*> (cmdPtr);
+            uint32_t nameOffset = dc->dylib.name.offset;
+            if (nameOffset < lc->cmdsize)
+            {
+                const char* dylibStr = reinterpret_cast<const char*> (cmdPtr + nameOffset);
+                juce::String dylibName (dylibStr, (size_t) (lc->cmdsize - nameOffset));
+                if (dylibName.contains ("/System/Library/Frameworks/AppKit.framework")
+                    || dylibName.contains ("/System/Library/Frameworks/Cocoa.framework"))
+                {
+                    outReason = "Links desktop AppKit/Cocoa (run patch_vst3_macho.sh on Mac first)";
+                    return false;
+                }
+            }
+        }
+
         cmdPtr += lc->cmdsize;
     }
 
-    if (modified)
-        return binaryFile.replaceWithData (slicePtr, (size_t) sliceSize);
-
-    return false;
-}
-int OpenVSTHostProcessor::patchAllImportedVST3Binaries()
-{
-    int patchedCount = 0;
-    auto sharedDir = getSharedPluginDirectory();
-
-    for (const auto& entry : juce::RangedDirectoryIterator (sharedDir, true, "*.vst3", juce::File::findDirectories))
+    if (! hasIosPlatform)
     {
-        auto macosDir = entry.getFile().getChildFile ("Contents").getChildFile ("MacOS");
-        if (macosDir.isDirectory())
-        {
-            for (const auto& binEntry : juce::RangedDirectoryIterator (macosDir, false, "*", juce::File::findFiles))
-            {
-                if (patchMachOBinaryToiOS (binEntry.getFile()))
-                    ++patchedCount;
-            }
-        }
+        outReason = "Missing iOS LC_BUILD_VERSION";
+        return false;
     }
 
-    return patchedCount;
+    if (! hasCodeSignature)
+    {
+        outReason = "Unsigned binary (would trigger iOS AMFI SIGKILL)";
+        return false;
+    }
+
+    return true;
+}
+
+bool OpenVSTHostProcessor::validateVST3BundleForiOS (const juce::File& vst3Bundle, juce::String& outReason) const
+{
+    auto macosDir = vst3Bundle.getChildFile ("Contents").getChildFile ("MacOS");
+    if (! macosDir.isDirectory())
+    {
+        outReason = "Missing Contents/MacOS directory";
+        return false;
+    }
+
+    bool checkedAny = false;
+    for (const auto& binEntry : juce::RangedDirectoryIterator (macosDir, false, "*", juce::File::findFiles))
+    {
+        checkedAny = true;
+        if (! validateMachOBinaryForiOS (binEntry.getFile(), outReason))
+            return false;
+    }
+
+    if (! checkedAny)
+    {
+        outReason = "No binary inside Contents/MacOS";
+        return false;
+    }
+
+    return true;
 }
 
 juce::String OpenVSTHostProcessor::detectAppGroupIdFromProvisioning() const
 {
     auto appBundle = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
     auto provisionFile = appBundle.getChildFile ("embedded.mobileprovision");
-
     if (! provisionFile.existsAsFile())
         provisionFile = appBundle.getParentDirectory().getParentDirectory().getChildFile ("embedded.mobileprovision");
 
@@ -170,7 +226,6 @@ juce::String OpenVSTHostProcessor::detectAppGroupIdFromProvisioning() const
             }
         }
     }
-
     return "group.com.openaudio.openvsthost";
 }
 
@@ -178,7 +233,6 @@ juce::File OpenVSTHostProcessor::getSharedPluginDirectory() const
 {
     auto groupId = detectAppGroupIdFromProvisioning();
     auto groupContainer = juce::File::getContainerForSecurityApplicationGroupIdentifier (groupId);
-
     if (groupContainer.isDirectory())
     {
         auto sharedDir = groupContainer.getChildFile ("ImportedVST3");
@@ -194,30 +248,66 @@ juce::File OpenVSTHostProcessor::getSharedPluginDirectory() const
 void OpenVSTHostProcessor::scanAvailablePlugins()
 {
     knownPluginList.clear();
+    juce::Array<juce::File> searchDirs;
 
     auto appBundle = juce::File::getSpecialLocation (juce::File::currentApplicationFile);
-    auto bundledDir = appBundle.getChildFile ("BundledVST3");
 
-    if (! bundledDir.isDirectory())
-        bundledDir = appBundle.getParentDirectory().getParentDirectory().getChildFile ("BundledVST3");
+    auto directBundled = appBundle.getChildFile ("BundledVST3");
+    if (directBundled.isDirectory())
+        searchDirs.addIfNotAlreadyThere (directBundled);
 
-    auto sharedDir = getSharedPluginDirectory();
-
-    juce::FileSearchPath searchPath;
-    if (bundledDir.isDirectory())
-        searchPath.add (bundledDir);
-    if (sharedDir.isDirectory())
-        searchPath.add (sharedDir);
-
-    for (int i = 0; i < formatManager.getNumFormats(); ++i)
+    auto parentApp = appBundle.getParentDirectory().getParentDirectory();
+    if (parentApp.isDirectory())
     {
-        auto* format = formatManager.getFormat (i);
-        juce::PluginDirectoryScanner scanner (knownPluginList, *format, searchPath, true, juce::File());
-        juce::String pluginBeingScanned;
-        while (scanner.scanNextFile (true, pluginBeingScanned)) {}
+        auto parentBundled = parentApp.getChildFile ("BundledVST3");
+        if (parentBundled.isDirectory())
+            searchDirs.addIfNotAlreadyThere (parentBundled);
     }
 
-    statusMessage = "Found " + juce::String (knownPluginList.getNumTypes()) + " VST3 plugin(s).";
+    auto sharedDir = getSharedPluginDirectory();
+    if (sharedDir.isDirectory())
+        searchDirs.addIfNotAlreadyThere (sharedDir);
+
+    auto docsDir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("ImportedVST3");
+    if (docsDir.isDirectory())
+        searchDirs.addIfNotAlreadyThere (docsDir);
+
+    int skippedCount = 0;
+    juce::String lastSkipReason;
+
+    for (const auto& dir : searchDirs)
+    {
+        for (const auto& entry : juce::RangedDirectoryIterator (dir, true, "*.vst3", juce::File::findDirectories))
+        {
+            juce::String reason;
+            if (! validateVST3BundleForiOS (entry.getFile(), reason))
+            {
+                ++skippedCount;
+                lastSkipReason = entry.getFile().getFileName() + ": " + reason;
+                continue;
+            }
+
+            for (int i = 0; i < formatManager.getNumFormats(); ++i)
+            {
+                auto* format = formatManager.getFormat (i);
+                juce::OwnedArray<juce::PluginDescription> foundTypes;
+                format->findAllTypesForFile (foundTypes, entry.getFile().getFullPathName());
+                for (auto* desc : foundTypes)
+                    knownPluginList.addType (*desc);
+            }
+        }
+    }
+
+    if (skippedCount > 0)
+    {
+        statusMessage = "Found " + juce::String (knownPluginList.getNumTypes())
+                        + " VST3(s). Skipped " + juce::String (skippedCount)
+                        + " (" + lastSkipReason + ")";
+    }
+    else
+    {
+        statusMessage = "Found " + juce::String (knownPluginList.getNumTypes()) + " VST3 plugin(s).";
+    }
 }
 
 juce::StringArray OpenVSTHostProcessor::getDiscoveredPluginNames() const
@@ -236,7 +326,6 @@ void OpenVSTHostProcessor::loadPluginByIndex (int index)
 
     juce::String errorMessage;
     auto instance = formatManager.createPluginInstance (types[index], currentSampleRate, currentBlockSize, errorMessage);
-
     if (instance != nullptr)
     {
         instance->prepareToPlay (currentSampleRate, currentBlockSize);
