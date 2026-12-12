@@ -21,6 +21,132 @@ void onZipPicked (const char* localFilePath, void* userData)
             safeEditor->handlePickedZipPath (pathStr);
     });
 }
+
+struct ZipScan
+{
+    bool hasBundle = false;
+    bool hasSingleFile = false;
+    bool hasDmg = false;
+    bool hasPkg = false;
+    juce::StringArray sampleNames;
+};
+
+ZipScan scanZip (juce::ZipFile& zip)
+{
+    ZipScan s;
+
+    for (int i = 0; i < zip.getNumEntries(); ++i)
+    {
+        auto* entry = zip.getEntry (i);
+        if (entry == nullptr)
+            continue;
+
+        const auto name = entry->filename;
+        if (name.startsWith ("__MACOSX"))
+            continue;
+
+        if (name.containsIgnoreCase (".vst3/"))
+            s.hasBundle = true;
+        else if (name.endsWithIgnoreCase (".vst3"))
+            s.hasSingleFile = true;
+
+        if (name.endsWithIgnoreCase (".dmg"))
+            s.hasDmg = true;
+        if (name.endsWithIgnoreCase (".pkg"))
+            s.hasPkg = true;
+
+        if (s.sampleNames.size() < 4)
+            s.sampleNames.add (name);
+    }
+
+    return s;
+}
+
+// Extracts .vst3 bundles from a zip. If the zip only contains other zips,
+// opens those too (up to 2 levels deep). Returns how many zips with bundles were extracted.
+int importZipRecursive (const juce::File& zipFile, const juce::File& targetDir,
+                        int depth, juce::String& problem)
+{
+    juce::ZipFile zip (zipFile);
+
+    if (zip.getNumEntries() == 0)
+    {
+        problem = "Not a readable ZIP: " + zipFile.getFileName();
+        return 0;
+    }
+
+    auto scan = scanZip (zip);
+
+    if (scan.hasBundle)
+    {
+        auto result = zip.uncompressTo (targetDir, true);
+        if (result.failed())
+        {
+            problem = "Zip error: " + result.getErrorMessage();
+            return 0;
+        }
+        return 1;
+    }
+
+    int imported = 0;
+
+    if (depth < 2)
+    {
+        for (int i = 0; i < zip.getNumEntries(); ++i)
+        {
+            auto* entry = zip.getEntry (i);
+            if (entry == nullptr)
+                continue;
+
+            const auto name = entry->filename;
+            if (name.startsWith ("__MACOSX") || ! name.endsWithIgnoreCase (".zip"))
+                continue;
+
+            std::unique_ptr<juce::InputStream> in (zip.createStreamForEntry (i));
+            if (in == nullptr)
+                continue;
+
+            auto tmp = juce::File::createTempFile (".zip");
+            {
+                juce::FileOutputStream out (tmp);
+                if (out.failedToOpen())
+                    continue;
+                out.writeFromInputStream (*in, -1);
+                out.flush();
+            }
+
+            juce::String innerProblem;
+            imported += importZipRecursive (tmp, targetDir, depth + 1, innerProblem);
+            tmp.deleteFile();
+
+            if (innerProblem.isNotEmpty() && problem.isEmpty())
+                problem = innerProblem;
+        }
+
+        if (imported > 0)
+        {
+            problem.clear();
+            return imported;
+        }
+
+        if (problem.isNotEmpty())
+            return 0;
+    }
+
+    if (scan.hasDmg)
+        problem = "This zip only contains a .dmg disk image, not a plugin. Extract the .vst3 from it first "
+                  "(for example with the GitHub Actions workflow), then import that zip.";
+    else if (scan.hasPkg)
+        problem = "This zip only contains a .pkg installer, not a plugin. Extract the .vst3 from it first, "
+                  "then import that zip.";
+    else if (scan.hasSingleFile)
+        problem = "This .vst3 is a single file (Windows style). A Mac plugin is a folder: "
+                  "Name.vst3/Contents/MacOS/...";
+    else
+        problem = "No .vst3 folder found in this zip. It contains: " + scan.sampleNames.joinIntoString (", ");
+
+    return 0;
+}
 }
 
 OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
@@ -158,71 +284,16 @@ void OpenVSTHostEditor::handlePickedZipPath (const juce::String& localZipPath)
 
     if (zipFile.hasFileExtension ("dmg;pkg"))
     {
-        statusLabel.setText ("DMG/PKG can't be opened here. Install it on a Mac, then zip the .vst3 folder.",
+        statusLabel.setText ("DMG/PKG can't be opened here. Extract the .vst3 first, then import that zip.",
                              juce::dontSendNotification);
         return;
     }
 
-    juce::ZipFile zip (zipFile);
-    if (zip.getNumEntries() == 0)
-    {
-        statusLabel.setText ("Not a readable ZIP: " + zipFile.getFileName(), juce::dontSendNotification);
-        return;
-    }
-
-    // Look inside the zip BEFORE extracting, so we can explain problems clearly
-    bool hasVst3Bundle = false;
-    bool hasVst3SingleFile = false;
-    bool hasDmg = false;
-    bool hasPkg = false;
-    juce::StringArray sampleNames;
-
-    for (int i = 0; i < zip.getNumEntries(); ++i)
-    {
-        if (auto* entry = zip.getEntry (i))
-        {
-            const auto name = entry->filename;
-
-            if (name.containsIgnoreCase (".vst3/"))
-                hasVst3Bundle = true;
-            else if (name.endsWithIgnoreCase (".vst3"))
-                hasVst3SingleFile = true;
-
-            if (name.endsWithIgnoreCase (".dmg"))
-                hasDmg = true;
-            if (name.endsWithIgnoreCase (".pkg"))
-                hasPkg = true;
-
-            if (sampleNames.size() < 4 && ! name.startsWith ("__MACOSX"))
-                sampleNames.add (name);
-        }
-    }
-
-    if (! hasVst3Bundle)
-    {
-        juce::String msg;
-
-        if (hasDmg)
-            msg = "This zip only contains a .dmg disk image, not a plugin. On a Mac, open the .dmg, "
-                  "run the installer, then zip the installed .vst3 folder "
-                  "(/Library/Audio/Plug-Ins/VST3/) and import that zip.";
-        else if (hasPkg)
-            msg = "This zip only contains a .pkg installer, not a plugin. Install it on a Mac, "
-                  "then zip the installed .vst3 folder and import that zip.";
-        else if (hasVst3SingleFile)
-            msg = "This .vst3 is a single file (Windows style). A Mac plugin is a folder: "
-                  "Name.vst3/Contents/MacOS/...";
-        else
-            msg = "No .vst3 folder found in this zip. It contains: " + sampleNames.joinIntoString (", ");
-
-        statusLabel.setText (msg, juce::dontSendNotification);
-        return;
-    }
-
+    juce::String problem;
     auto targetDir = audioProcessor.getSharedPluginDirectory();
-    auto result = zip.uncompressTo (targetDir, true);
+    const int imported = importZipRecursive (zipFile, targetDir, 0, problem);
 
-    if (result.wasOk())
+    if (imported > 0)
     {
         audioProcessor.scanAvailablePlugins();
         refreshPluginDropdown();
@@ -230,7 +301,8 @@ void OpenVSTHostEditor::handlePickedZipPath (const juce::String& localZipPath)
     }
     else
     {
-        statusLabel.setText ("Zip error: " + result.getErrorMessage(), juce::dontSendNotification);
+        statusLabel.setText (problem.isNotEmpty() ? problem : juce::String ("Import failed."),
+                             juce::dontSendNotification);
     }
 }
 
