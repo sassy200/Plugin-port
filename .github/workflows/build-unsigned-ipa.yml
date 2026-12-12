@@ -19,6 +19,10 @@ jobs:
           git clone --depth 1 --branch 8.0.4 "${HOST}/${REPO}" JUCE
           bash scripts/patch_juce_ios_vst3.sh JUCE
 
+      - name: Build Unicorn-TCI (Non-JIT ARM64 Interpreter) for iOS
+        run: |
+          bash scripts/build_unicorn_ios_tci.sh
+
       - name: Configure CMake for iOS
         run: |
           cmake -B build -G Xcode \
