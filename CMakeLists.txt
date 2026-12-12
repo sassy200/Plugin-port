@@ -4,7 +4,7 @@ project(OpenVSTHost VERSION 1.0.0)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Minimal AppKitStub dynamic framework for iOS
+# Minimal AppKitStub dynamic framework for pre-patched native iOS VST3s
 add_library(AppKitStub SHARED
     Source/AppKitStub/AppKitStub.c
     Source/AppKitStub/AppKitStub.h
@@ -52,10 +52,19 @@ target_sources(OpenVSTHost
         Source/PluginEditor.h
         Source/AppKitShim.h
         Source/AppKitShim.mm
+        Source/MachOUserLoader.cpp
+        Source/MachOUserLoader.h
+        Source/EmulatedVST3Host.cpp
+        Source/EmulatedVST3Host.h
 )
 
 set_source_files_properties(Source/AppKitShim.mm PROPERTIES
     COMPILE_FLAGS "-fobjc-arc"
+)
+
+target_include_directories(OpenVSTHost
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unicorn_ios/include"
 )
 
 target_compile_definitions(OpenVSTHost
@@ -68,9 +77,14 @@ target_compile_definitions(OpenVSTHost
         JUCE_DISPLAY_SPLASH_SCREEN=0
 )
 
+set(UNICORN_IOS_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unicorn_ios/lib")
+
 target_link_libraries(OpenVSTHost
     PRIVATE
         AppKitStub
+        "${UNICORN_IOS_LIB_DIR}/libunicorn.a"
+        "${UNICORN_IOS_LIB_DIR}/libaarch64-softmmu.a"
+        "${UNICORN_IOS_LIB_DIR}/libunicorn-common.a"
         juce::juce_audio_utils
         juce::juce_audio_processors
         juce::juce_gui_extra
