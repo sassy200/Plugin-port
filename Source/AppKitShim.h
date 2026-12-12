@@ -9,6 +9,10 @@ extern "C" {
 void* CreateDesktopPluginHostView(CGRect frame, void** outNSViewPtr);
 void DestroyDesktopPluginHostView(void* hostView);
 
+// App-Extension-safe document picker for Standalone & AUv3 on iPadOS
+typedef void (*ZipPickerCallback)(const char* localFilePath, void* userData);
+void PresentiOSZipDocumentPicker(void* nativeViewHandle, ZipPickerCallback callback, void* userData);
+
 #ifdef __cplusplus
 }
 #endif
