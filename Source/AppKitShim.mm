@@ -2,7 +2,10 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+
+@class ShimNSWindow;
 
 @interface ShimNSEvent : NSObject
 @property (nonatomic, assign) NSUInteger type;
@@ -17,6 +20,8 @@
 @property (nonatomic, copy) NSString* characters;
 @property (nonatomic, copy) NSString* charactersIgnoringModifiers;
 @property (nonatomic, assign) unsigned short keyCode;
+- (CGFloat)deltaX;
+- (CGFloat)deltaY;
 @end
 
 @implementation ShimNSEvent
@@ -25,87 +30,68 @@
 @end
 
 @interface ShimNSWindow : NSObject
-@property (nonatomic, assign) UIView* backingView;
-@property (nonatomic, retain) id firstResponder;
+@property (nonatomic, weak) UIView* backingView;
+@property (nonatomic, strong) id firstResponder;
+- (CGRect)frame;
+- (CGFloat)backingScaleFactor;
+- (BOOL)makeFirstResponder:(id)responder;
+- (CGPoint)mouseLocationOutsideOfEventStream;
 @end
 
 @implementation ShimNSWindow
 - (CGRect)frame {
     return self.backingView ? [self.backingView convertRect:self.backingView.bounds toView:nil] : CGRectZero;
 }
-- (CGFloat)backingScaleFactor { return [UIScreen mainScreen].scale; }
-- (BOOL)makeFirstResponder:(id)responder { self.firstResponder = responder; return YES; }
-- (CGPoint)mouseLocationOutsideOfEventStream { return CGPointZero; }
-- (void)dealloc { [_firstResponder release]; [super dealloc]; }
+- (CGFloat)backingScaleFactor {
+    return [UIScreen mainScreen].scale;
+}
+- (BOOL)makeFirstResponder:(id)responder {
+    self.firstResponder = responder;
+    return YES;
+}
+- (CGPoint)mouseLocationOutsideOfEventStream {
+    return CGPointZero;
+}
 @end
 
-@interface ShimNSView : NSObject
-@property (nonatomic, retain) UIView* uiView;
-@property (nonatomic, assign) ShimNSWindow* window;
-@property (nonatomic, assign) ShimNSView* superview;
-@property (nonatomic, retain) NSMutableArray<ShimNSView*>* subviews;
-@property (nonatomic, assign) CGRect frame;
-@property (nonatomic, assign) BOOL hidden;
+// Inherit directly from UIView so addSubview / layout calls never throw unrecognized selector
+@interface ShimNSView : UIView
+@property (nonatomic, strong) ShimNSWindow* shimWindow;
 @property (nonatomic, assign) BOOL wantsLayer;
-@property (nonatomic, retain) CALayer* layer;
+- (BOOL)isFlipped;
+- (void)setNeedsDisplay:(BOOL)flag;
+- (void)setNeedsDisplayInRect:(CGRect)invalidRect;
+- (void)dispatchEventSelector:(SEL)sel withEvent:(ShimNSEvent*)event;
 @end
 
 @implementation ShimNSView
 - (instancetype)initWithFrame:(CGRect)frameRect {
-    if (self = [super init]) {
-        _frame = frameRect;
-        _subviews = [[NSMutableArray alloc] init];
-        _uiView = [[UIView alloc] initWithFrame:frameRect];
-        _uiView.backgroundColor = [UIColor clearColor];
-        _uiView.clipsToBounds = YES;
-        _layer = [_uiView.layer retain];
+    if (self = [super initWithFrame:frameRect]) {
+        self.backgroundColor = [UIColor clearColor];
+        self.clipsToBounds = YES;
+        self.userInteractionEnabled = YES;
+        self.multipleTouchEnabled = YES;
         _wantsLayer = YES;
     }
     return self;
 }
-- (void)dealloc {
-    [_uiView release];
-    [_subviews release];
-    [_layer release];
-    [super dealloc];
-}
-- (CGRect)bounds { return CGRectMake(0, 0, self.frame.size.width, self.frame.size.height); }
-- (void)setFrame:(CGRect)frame { _frame = frame; self.uiView.frame = frame; }
-- (void)setFrameSize:(CGSize)newSize { CGRect f = self.frame; f.size = newSize; self.frame = f; }
-- (void)setFrameOrigin:(CGPoint)newOrigin { CGRect f = self.frame; f.origin = newOrigin; self.frame = f; }
-- (void)addSubview:(ShimNSView*)view {
-    if (!view) return;
-    view.superview = self;
-    view.window = self.window;
-    [self.subviews addObject:view];
-    [self.uiView addSubview:view.uiView];
-    if ([view respondsToSelector:@selector(viewDidMoveToWindow)])
-        [view performSelector:@selector(viewDidMoveToWindow)];
-}
-- (void)removeFromSuperview {
-    [self.uiView removeFromSuperview];
-    [self.superview.subviews removeObject:self];
-    self.superview = nil;
-}
+
+- (BOOL)isFlipped { return YES; }
+
 - (void)setNeedsDisplay:(BOOL)flag {
-    if (flag) { [self.uiView setNeedsDisplay]; [self.layer setNeedsDisplay]; }
+    if (flag) {
+        [super setNeedsDisplay];
+        [self.layer setNeedsDisplay];
+    }
 }
+
 - (void)setNeedsDisplayInRect:(CGRect)invalidRect {
-    [self.uiView setNeedsDisplayInRect:invalidRect];
+    [super setNeedsDisplayInRect:invalidRect];
     [self.layer setNeedsDisplayInRect:invalidRect];
 }
-- (CGPoint)convertPoint:(CGPoint)point fromView:(ShimNSView*)view {
-    return [self.uiView convertPoint:point fromView:(view ? view.uiView : nil)];
-}
-- (CGPoint)convertPoint:(CGPoint)point toView:(ShimNSView*)view {
-    return [self.uiView convertPoint:point toView:(view ? view.uiView : nil)];
-}
-- (BOOL)isFlipped { return YES; }
-- (BOOL)acceptsFirstResponder { return YES; }
-- (BOOL)becomeFirstResponder { return YES; }
-- (BOOL)resignFirstResponder { return YES; }
+
 - (void)dispatchEventSelector:(SEL)sel withEvent:(ShimNSEvent*)event {
-    ShimNSView* target = (self.subviews.lastObject != nil) ? self.subviews.lastObject : self;
+    UIView* target = (self.subviews.lastObject != nil) ? self.subviews.lastObject : self;
     if ([target respondsToSelector:sel]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -114,6 +100,7 @@
     }
 }
 @end
+
 static void EnsureAppKitRuntimeShimsRegistered(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -129,30 +116,45 @@ static void EnsureAppKitRuntimeShimsRegistered(void) {
             if (Class cls = objc_allocateClassPair([ShimNSEvent class], "NSEvent", 0))
                 objc_registerClassPair(cls);
         }
+        if (!objc_getClass("NSColor")) {
+            if (Class cls = objc_allocateClassPair([UIColor class], "NSColor", 0))
+                objc_registerClassPair(cls);
+        }
+        if (!objc_getClass("NSFont")) {
+            if (Class cls = objc_allocateClassPair([UIFont class], "NSFont", 0))
+                objc_registerClassPair(cls);
+        }
+        if (!objc_getClass("NSImage")) {
+            if (Class cls = objc_allocateClassPair([UIImage class], "NSImage", 0))
+                objc_registerClassPair(cls);
+        }
     });
 }
 
 @interface DesktopPluginHostUIView : UIView
-@property (nonatomic, retain) ShimNSView* rootNSView;
-@property (nonatomic, retain) ShimNSWindow* shimWindow;
+@property (nonatomic, strong) ShimNSView* rootNSView;
+@property (nonatomic, strong) ShimNSWindow* shimWindow;
 @end
 
 @implementation DesktopPluginHostUIView
-
 - (instancetype)initWithFrame:(CGRect)frame {
     if (self = [super initWithFrame:frame]) {
         self.multipleTouchEnabled = YES;
         self.userInteractionEnabled = YES;
+        self.backgroundColor = [UIColor colorWithWhite:0.1 alpha:1.0];
+
         _shimWindow = [[ShimNSWindow alloc] init];
         _shimWindow.backingView = self;
-        _rootNSView = [[ShimNSView alloc] initWithFrame:CGRectMake(0, 0, frame.size.width, frame.size.height)];
-        _rootNSView.window = _shimWindow;
-        [self addSubview:_rootNSView.uiView];
 
-        UIHoverGestureRecognizer* hover = [[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(handleHover:)] autorelease];
+        _rootNSView = [[ShimNSView alloc] initWithFrame:self.bounds];
+        _rootNSView.shimWindow = _shimWindow;
+        _rootNSView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self addSubview:_rootNSView];
+
+        UIHoverGestureRecognizer* hover = [[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(handleHover:)];
         [self addGestureRecognizer:hover];
 
-        UIPanGestureRecognizer* scroll = [[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleScroll:)] autorelease];
+        UIPanGestureRecognizer* scroll = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleScroll:)];
         scroll.allowedScrollTypesMask = UIScrollTypeMaskAll;
         scroll.minimumNumberOfTouches = 2;
         [self addGestureRecognizer:scroll];
@@ -160,23 +162,13 @@ static void EnsureAppKitRuntimeShimsRegistered(void) {
     return self;
 }
 
-- (void)dealloc {
-    [_rootNSView release];
-    [_shimWindow release];
-    [super dealloc];
-}
-
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.rootNSView.frame = self.bounds;
-    for (ShimNSView* child in self.rootNSView.subviews)
-        child.frame = self.bounds;
 }
 
-- (BOOL)canBecomeFirstResponder { return YES; }
-
 - (ShimNSEvent*)makeMouseEventAt:(CGPoint)pt type:(NSUInteger)type button:(NSInteger)btn clicks:(NSInteger)clicks {
-    ShimNSEvent* ev = [[[ShimNSEvent alloc] init] autorelease];
+    ShimNSEvent* ev = [[ShimNSEvent alloc] init];
     ev.type = type;
     ev.locationInWindow = pt;
     ev.buttonNumber = btn;
@@ -186,14 +178,15 @@ static void EnsureAppKitRuntimeShimsRegistered(void) {
 }
 
 - (void)handleHover:(UIHoverGestureRecognizer*)gr {
-    CGPoint pt = [gr locationInView:self];
-    [self.rootNSView dispatchEventSelector:NSSelectorFromString(@"mouseMoved:") withEvent:[self makeMouseEventAt:pt type:5 button:0 clicks:0]];
+    CGPoint pt = [gr locationInView:self.rootNSView];
+    [self.rootNSView dispatchEventSelector:NSSelectorFromString(@"mouseMoved:")
+                                withEvent:[self makeMouseEventAt:pt type:5 button:0 clicks:0]];
 }
 
 - (void)handleScroll:(UIPanGestureRecognizer*)gr {
-    CGPoint delta = [gr translationInView:self];
-    [gr setTranslation:CGPointZero inView:self];
-    ShimNSEvent* ev = [self makeMouseEventAt:[gr locationInView:self] type:22 button:0 clicks:0];
+    CGPoint delta = [gr translationInView:self.rootNSView];
+    [gr setTranslation:CGPointZero inView:self.rootNSView];
+    ShimNSEvent* ev = [self makeMouseEventAt:[gr locationInView:self.rootNSView] type:22 button:0 clicks:0];
     ev.scrollingDeltaX = delta.x;
     ev.scrollingDeltaY = delta.y;
     ev.hasPreciseScrollingDeltas = YES;
@@ -203,7 +196,7 @@ static void EnsureAppKitRuntimeShimsRegistered(void) {
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     [self becomeFirstResponder];
     UITouch* t = touches.anyObject;
-    CGPoint pt = [t locationInView:self];
+    CGPoint pt = [t locationInView:self.rootNSView];
     BOOL right = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
     SEL sel = right ? NSSelectorFromString(@"rightMouseDown:") : NSSelectorFromString(@"mouseDown:");
     [self.rootNSView dispatchEventSelector:sel withEvent:[self makeMouseEventAt:pt type:(right ? 3 : 1) button:(right ? 1 : 0) clicks:(NSInteger)t.tapCount]];
@@ -211,7 +204,7 @@ static void EnsureAppKitRuntimeShimsRegistered(void) {
 
 - (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     UITouch* t = touches.anyObject;
-    CGPoint pt = [t locationInView:self];
+    CGPoint pt = [t locationInView:self.rootNSView];
     BOOL right = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
     SEL sel = right ? NSSelectorFromString(@"rightMouseDragged:") : NSSelectorFromString(@"mouseDragged:");
     [self.rootNSView dispatchEventSelector:sel withEvent:[self makeMouseEventAt:pt type:(right ? 7 : 6) button:(right ? 1 : 0) clicks:1]];
@@ -219,54 +212,95 @@ static void EnsureAppKitRuntimeShimsRegistered(void) {
 
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
     UITouch* t = touches.anyObject;
-    CGPoint pt = [t locationInView:self];
+    CGPoint pt = [t locationInView:self.rootNSView];
     BOOL right = (event.buttonMask & UIEventButtonMaskSecondary) != 0;
     SEL sel = right ? NSSelectorFromString(@"rightMouseUp:") : NSSelectorFromString(@"mouseUp:");
     [self.rootNSView dispatchEventSelector:sel withEvent:[self makeMouseEventAt:pt type:(right ? 4 : 2) button:(right ? 1 : 0) clicks:1]];
 }
-
-- (void)pressesBegan:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
-    for (UIPress* press in presses) {
-        if (press.key) {
-            ShimNSEvent* ev = [[[ShimNSEvent alloc] init] autorelease];
-            ev.type = 10;
-            ev.characters = press.key.characters;
-            ev.charactersIgnoringModifiers = press.key.charactersIgnoringModifiers;
-            ev.keyCode = (unsigned short)press.key.keyCode;
-            ev.timestamp = CACurrentMediaTime();
-            [self.rootNSView dispatchEventSelector:NSSelectorFromString(@"keyDown:") withEvent:ev];
-        }
-    }
-}
-
-- (void)pressesEnded:(NSSet<UIPress*>*)presses withEvent:(UIPressesEvent*)event {
-    for (UIPress* press in presses) {
-        if (press.key) {
-            ShimNSEvent* ev = [[[ShimNSEvent alloc] init] autorelease];
-            ev.type = 11;
-            ev.characters = press.key.characters;
-            ev.charactersIgnoringModifiers = press.key.charactersIgnoringModifiers;
-            ev.keyCode = (unsigned short)press.key.keyCode;
-            ev.timestamp = CACurrentMediaTime();
-            [self.rootNSView dispatchEventSelector:NSSelectorFromString(@"keyUp:") withEvent:ev];
-        }
-    }
-}
-
 @end
 
 extern "C" void* CreateDesktopPluginHostView(CGRect frame, void** outNSViewPtr) {
     EnsureAppKitRuntimeShimsRegistered();
     DesktopPluginHostUIView* host = [[DesktopPluginHostUIView alloc] initWithFrame:frame];
     if (outNSViewPtr)
-        *outNSViewPtr = (void*)host.rootNSView;
-    return (void*)host;
+        *outNSViewPtr = (__bridge void*)host.rootNSView;
+    return (__bridge_retained void*)host;
 }
 
 extern "C" void DestroyDesktopPluginHostView(void* hostView) {
     if (hostView) {
-        UIView* view = (UIView*)hostView;
+        DesktopPluginHostUIView* view = (__bridge_transfer DesktopPluginHostUIView*)hostView;
         [view removeFromSuperview];
-        [view release];
     }
+}
+
+// App-Extension-Safe Document Picker (Works in BOTH Standalone AND AUv3 .appex!)
+@interface ZipPickerDelegate : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, assign) ZipPickerCallback callback;
+@property (nonatomic, assign) void* userData;
+@end
+
+static ZipPickerDelegate* gActiveZipPickerDelegate = nil;
+
+@implementation ZipPickerDelegate
+- (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+    NSURL* picked = urls.firstObject;
+    if (picked && self.callback) {
+        self.callback(picked.path.UTF8String, self.userData);
+    }
+    gActiveZipPickerDelegate = nil;
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController*)controller {
+    if (self.callback) {
+        self.callback(nullptr, self.userData);
+    }
+    gActiveZipPickerDelegate = nil;
+}
+@end
+
+extern "C" void PresentiOSZipDocumentPicker(void* nativeViewHandle, ZipPickerCallback callback, void* userData) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView* anchorView = (__bridge UIView*)nativeViewHandle;
+        UIViewController* presenter = nil;
+
+        // Walk UIResponder chain (100% App-Extension-safe; avoids [UIApplication sharedApplication])
+        UIResponder* responder = anchorView;
+        while (responder != nil) {
+            if ([responder isKindOfClass:[UIViewController class]]) {
+                presenter = (UIViewController*)responder;
+                break;
+            }
+            responder = [responder nextResponder];
+        }
+
+        if (presenter == nil) {
+            if (callback) callback(nullptr, userData);
+            return;
+        }
+
+        while (presenter.presentedViewController != nil) {
+            presenter = presenter.presentedViewController;
+        }
+
+        ZipPickerDelegate* delegate = [[ZipPickerDelegate alloc] init];
+        delegate.callback = callback;
+        delegate.userData = userData;
+        gActiveZipPickerDelegate = delegate;
+
+        // asCopy:YES copies the zip into the container's tmp directory with full read access
+        UIDocumentPickerViewController* picker = [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[UTTypeZIP] asCopy:YES];
+        picker.delegate = delegate;
+        picker.allowsMultipleSelection = NO;
+        picker.modalPresentationStyle = UIModalPresentationFormSheet;
+
+        if (picker.popoverPresentationController != nil && anchorView != nil) {
+            picker.popoverPresentationController.sourceView = anchorView;
+            picker.popoverPresentationController.sourceRect = CGRectMake(
+                CGRectGetMidX(anchorView.bounds), CGRectGetMinY(anchorView.bounds) + 44.0, 1.0, 1.0);
+        }
+
+        [presenter presentViewController:picker animated:YES completion:nil];
+    });
 }
