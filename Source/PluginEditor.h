@@ -9,22 +9,22 @@ public:
 
     void paint (juce::Graphics&) override;
     void resized() override;
+    void refreshPluginDropdown();
+    void rebuildHostedEditor();
+    void handlePickedZipPath (const juce::String& localZipPath);
 
 private:
     OpenVSTHostProcessor& audioProcessor;
 
     juce::ComboBox pluginSelector;
     juce::TextButton scanButton { "Scan" };
-    juce::TextButton importZipButton { "Import .zip" };
-    juce::ToggleButton genericToggle { "Sliders" };
+    juce::TextButton importZipButton { "Import Zip" };
+    juce::ToggleButton genericToggle { "Generic UI" };
     juce::Label statusLabel;
 
     std::unique_ptr<juce::AudioProcessorEditor> hostedPluginEditor;
     std::unique_ptr<juce::UIViewComponent> nativeHostViewComponent;
-    std::unique_ptr<juce::FileChooser> fileChooser;
 
-    void refreshPluginDropdown();
-    void rebuildHostedEditor();
     void importZipBundle();
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OpenVSTHostEditor)
