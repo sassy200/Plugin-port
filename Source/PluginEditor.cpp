@@ -57,7 +57,8 @@ OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
 
     addAndMakeVisible (statusLabel);
     statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
-    statusLabel.setJustificationType (juce::Justification::centredLeft);
+    statusLabel.setJustificationType (juce::Justification::topLeft);
+    statusLabel.setMinimumHorizontalScale (1.0f);
 
     juce::Component::SafePointer<OpenVSTHostEditor> safeThis (this);
     audioProcessor.onPluginLoaded = [safeThis]
@@ -107,7 +108,7 @@ void OpenVSTHostEditor::rebuildHostedEditor()
 
             auto targetW = juce::jlimit (400, 1100, editor->getWidth());
             auto targetH = juce::jlimit (300, 800, editor->getHeight());
-            setSize (targetW + 24, targetH + 90);
+            setSize (targetW + 24, targetH + 130);
         }
         else
         {
@@ -157,7 +158,8 @@ void OpenVSTHostEditor::handlePickedZipPath (const juce::String& localZipPath)
 
     if (zipFile.hasFileExtension ("dmg;pkg"))
     {
-        statusLabel.setText ("DMG/PKG can't be opened here. Extract the .vst3 and zip it.", juce::dontSendNotification);
+        statusLabel.setText ("DMG/PKG can't be opened here. Install it on a Mac, then zip the .vst3 folder.",
+                             juce::dontSendNotification);
         return;
     }
 
@@ -165,6 +167,55 @@ void OpenVSTHostEditor::handlePickedZipPath (const juce::String& localZipPath)
     if (zip.getNumEntries() == 0)
     {
         statusLabel.setText ("Not a readable ZIP: " + zipFile.getFileName(), juce::dontSendNotification);
+        return;
+    }
+
+    // Look inside the zip BEFORE extracting, so we can explain problems clearly
+    bool hasVst3Bundle = false;
+    bool hasVst3SingleFile = false;
+    bool hasDmg = false;
+    bool hasPkg = false;
+    juce::StringArray sampleNames;
+
+    for (int i = 0; i < zip.getNumEntries(); ++i)
+    {
+        if (auto* entry = zip.getEntry (i))
+        {
+            const auto name = entry->filename;
+
+            if (name.containsIgnoreCase (".vst3/"))
+                hasVst3Bundle = true;
+            else if (name.endsWithIgnoreCase (".vst3"))
+                hasVst3SingleFile = true;
+
+            if (name.endsWithIgnoreCase (".dmg"))
+                hasDmg = true;
+            if (name.endsWithIgnoreCase (".pkg"))
+                hasPkg = true;
+
+            if (sampleNames.size() < 4 && ! name.startsWith ("__MACOSX"))
+                sampleNames.add (name);
+        }
+    }
+
+    if (! hasVst3Bundle)
+    {
+        juce::String msg;
+
+        if (hasDmg)
+            msg = "This zip only contains a .dmg disk image, not a plugin. On a Mac, open the .dmg, "
+                  "run the installer, then zip the installed .vst3 folder "
+                  "(/Library/Audio/Plug-Ins/VST3/) and import that zip.";
+        else if (hasPkg)
+            msg = "This zip only contains a .pkg installer, not a plugin. Install it on a Mac, "
+                  "then zip the installed .vst3 folder and import that zip.";
+        else if (hasVst3SingleFile)
+            msg = "This .vst3 is a single file (Windows style). A Mac plugin is a folder: "
+                  "Name.vst3/Contents/MacOS/...";
+        else
+            msg = "No .vst3 folder found in this zip. It contains: " + sampleNames.joinIntoString (", ");
+
+        statusLabel.setText (msg, juce::dontSendNotification);
         return;
     }
 
@@ -202,7 +253,7 @@ void OpenVSTHostEditor::resized()
     pluginSelector.setBounds (topBar);
 
     area.removeFromTop (6);
-    statusLabel.setBounds (area.removeFromTop (24));
+    statusLabel.setBounds (area.removeFromTop (80));
     area.removeFromTop (8);
 
     if (hostedPluginEditor != nullptr)
