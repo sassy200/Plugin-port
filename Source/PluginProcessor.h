@@ -1,4 +1,5 @@
 #pragma once
+
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 
@@ -31,10 +32,8 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    // Plugin Hosting, Scanning & On-Device Mach-O Patching
     void scanAvailablePlugins();
     void loadPluginByIndex (int index);
-    int patchAllImportedVST3Binaries();
     juce::StringArray getDiscoveredPluginNames() const;
     juce::AudioPluginInstance* getHostedPlugin() const { return hostedPlugin.get(); }
     juce::String getStatusMessage() const { return statusMessage; }
@@ -46,14 +45,15 @@ private:
     juce::AudioPluginFormatManager formatManager;
     juce::KnownPluginList knownPluginList;
     std::unique_ptr<juce::AudioPluginInstance> hostedPlugin;
-    juce::String statusMessage { "Ready. Import a .zip or select a bundled VST3." };
-    juce::CriticalSection pluginLock;
 
+    juce::String statusMessage { "Ready. Import a patched .zip or select a bundled VST3." };
+    juce::CriticalSection pluginLock;
     double currentSampleRate = 44100.0;
     int currentBlockSize = 512;
 
     juce::String detectAppGroupIdFromProvisioning() const;
-    bool patchMachOBinaryToiOS (const juce::File& binaryFile) const;
+    bool validateVST3BundleForiOS (const juce::File& vst3Bundle, juce::String& outReason) const;
+    bool validateMachOBinaryForiOS (const juce::File& binaryFile, juce::String& outReason) const;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (OpenVSTHostProcessor)
 };
