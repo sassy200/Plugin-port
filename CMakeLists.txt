@@ -78,13 +78,13 @@ target_compile_definitions(OpenVSTHost
 )
 
 set(UNICORN_IOS_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unicorn_ios/lib")
+# FIX: Dynamically find all built Unicorn static libraries instead of hardcoding them
+file(GLOB UNICORN_LIBS "${UNICORN_IOS_LIB_DIR}/*.a")
 
 target_link_libraries(OpenVSTHost
     PRIVATE
         AppKitStub
-        "${UNICORN_IOS_LIB_DIR}/libunicorn.a"
-        "${UNICORN_IOS_LIB_DIR}/libaarch64-softmmu.a"
-        "${UNICORN_IOS_LIB_DIR}/libunicorn-common.a"
+        ${UNICORN_LIBS}
         juce::juce_audio_utils
         juce::juce_audio_processors
         juce::juce_gui_extra
