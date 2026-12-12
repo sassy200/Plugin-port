@@ -193,7 +193,8 @@ bool MachOUserLoader::loadBinary (const juce::File& binaryFile, juce::String& ou
         if (p == MAP_FAILED)
             return false;
         outHostPtr = static_cast<uint8_t*> (p);
-        uc_err e = uc_mem_map_ptr (uc, reinterpret_cast<uint64_t> (outHostPtr), sz, UC_PROT_ALL, outHostPtr);
+        // FIX: Use UC_PROT_READ | UC_PROT_WRITE to avoid iOS W^X crashes
+        uc_err e = uc_mem_map_ptr (uc, reinterpret_cast<uint64_t> (outHostPtr), sz, UC_PROT_READ | UC_PROT_WRITE, outHostPtr);
         return e == UC_ERR_OK;
     };
 
@@ -313,7 +314,8 @@ bool MachOUserLoader::parseAndMapMachO (const uint8_t* slicePtr, size_t sliceSiz
     imageBase = reinterpret_cast<uint64_t> (imageMem);
     vmSlide = imageBase - minVmAddr;
 
-    uc_err err = uc_mem_map_ptr (uc, imageBase, totalImageSize, UC_PROT_ALL, imageMem);
+    // FIX: Use UC_PROT_READ | UC_PROT_WRITE to avoid iOS W^X crashes
+    uc_err err = uc_mem_map_ptr (uc, imageBase, totalImageSize, UC_PROT_READ | UC_PROT_WRITE, imageMem);
     if (err != UC_ERR_OK)
     {
         munmap (imageMem, totalImageSize);
@@ -707,7 +709,8 @@ bool MachOUserLoader::onUnmappedMemHook (uc_engine* engine, uc_mem_type, uint64_
     void* zeroPage = mmap (nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (zeroPage == MAP_FAILED)
         return false;
-    uc_mem_map_ptr (engine, pageBase, 4096, UC_PROT_ALL, zeroPage);
+    // FIX: Use UC_PROT_READ | UC_PROT_WRITE to avoid iOS W^X crashes
+    uc_mem_map_ptr (engine, pageBase, 4096, UC_PROT_READ | UC_PROT_WRITE, zeroPage);
     self->mappedSegments.push_back ({ static_cast<uint8_t*> (zeroPage), pageBase, 4096 });
     return true;
 }
