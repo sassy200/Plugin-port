@@ -1,9 +1,52 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "EmulatedVST3Host.h"
+#include "MachOUserLoader.h"
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
 #include <libkern/OSByteOrder.h>
+
+namespace
+{
+// Picks the detailed version when the loader has error reporting (the fixed source)
+template <typename Loader>
+auto loaderDetail (Loader& l, int) -> decltype (l.getLastError())
+{
+    return l.getLastError() + " | Missing imports: " + l.getUnresolvedImports().joinIntoString (", ");
+}
+
+template <typename Loader>
+juce::String loaderDetail (Loader&, long)
+{
+    return "(old loader: the source fixes are NOT in this build)";
+}
+
+// Repeats the emulated load step by step to find where it stops
+juce::String diagnoseBundle (const juce::File& bundle)
+{
+    auto binaries = bundle.getChildFile ("Contents").getChildFile ("MacOS")
+                          .findChildFiles (juce::File::findFiles, false);
+    if (binaries.isEmpty())
+        return "No binary in Contents/MacOS";
+
+    auto loader = std::make_unique<MachOUserLoader>();
+    juce::String error;
+    if (! loader->loadBinary (binaries.getFirst(), error))
+        return "Load failed: " + error;
+
+    if (auto entry = loader->findExportedSymbol ("bundleEntry"))
+        loader->callGuestFunction (entry, 0);
+
+    const auto getFactory = loader->findExportedSymbol ("GetPluginFactory");
+    if (getFactory == 0)
+        return "GetPluginFactory not found. " + loaderDetail (*loader, 0);
+
+    if (loader->callGuestFunction (getFactory) == 0)
+        return "GetPluginFactory returned nothing. " + loaderDetail (*loader, 0);
+
+    return "Factory created, but no audio plug-in was listed. " + loaderDetail (*loader, 0);
+}
+}
 
 OpenVSTHostProcessor::OpenVSTHostProcessor()
     : AudioProcessor (BusesProperties()
@@ -276,11 +319,18 @@ void OpenVSTHostProcessor::scanAvailablePlugins()
 
     int nativeCount = 0;
     int emulatedCount = 0;
+    int bundleCount = 0;
+    juce::String report;
+    juce::String firstProblem;
 
     for (const auto& dir : searchDirs)
     {
+        report << "Searched: " << dir.getFullPathName() << "\n";
+
         for (const auto& entry : juce::RangedDirectoryIterator (dir, true, "*.vst3", juce::File::findDirectories))
         {
+            ++bundleCount;
+            const int countBefore = nativeCount + emulatedCount;
             juce::String reason;
             bool isNativePatched = validateVST3BundleForiOS (entry.getFile(), reason);
 
@@ -304,12 +354,33 @@ void OpenVSTHostProcessor::scanAvailablePlugins()
                     }
                 }
             }
+
+            report << "Bundle: " << entry.getFile().getFileName() << " (" << reason << ")\n";
+
+            if (nativeCount + emulatedCount == countBefore)
+            {
+                auto problem = isNativePatched ? juce::String ("Native iOS bundles are not supported yet")
+                                               : diagnoseBundle (entry.getFile());
+                report << "  " << problem << "\n";
+                if (firstProblem.isEmpty())
+                    firstProblem = problem;
+            }
         }
     }
 
     statusMessage = "Found " + juce::String (knownPluginList.getNumTypes())
                     + " VST3(s) (" + juce::String (nativeCount) + " native, "
                     + juce::String (emulatedCount) + " emulated).";
+
+    if (bundleCount == 0)
+        statusMessage << " No .vst3 folder on disk.";
+    else if (firstProblem.isNotEmpty())
+        statusMessage << " " << firstProblem;
+
+    // Full text, readable in the Files app
+    juce::File::getSpecialLocation (juce::File::userDocumentsDirectory)
+        .getChildFile ("scan-report.txt")
+        .replaceWithText (statusMessage + "\n\n" + report);
 }
 
 juce::StringArray OpenVSTHostProcessor::getDiscoveredPluginNames() const
