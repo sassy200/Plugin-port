@@ -18,7 +18,12 @@ jobs:
             echo "== $dmg"
             mp=$(mktemp -d)
             work=$(mktemp -d)
-            yes | hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mp"
+
+            # "Y" answers the license agreement prompt if the dmg has one
+            hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mp" <<< "Y"
+
+            echo "-- dmg contents:"
+            find "$mp" -maxdepth 4 | head -50
 
             # plugin bundles sitting directly in the dmg
             find "$mp" -maxdepth 4 -name "*.vst3" -exec cp -R {} "$work"/ \;
@@ -29,6 +34,9 @@ jobs:
             done
 
             hdiutil detach "$mp" -quiet || true
+
+            echo "-- found vst3 bundles:"
+            find "$work" -name "*.vst3" -type d
 
             find "$work" -name "*.vst3" -type d | while read -r b; do
               name=$(basename "$b" .vst3)
