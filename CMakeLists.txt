@@ -37,6 +37,8 @@ juce_add_plugin(OpenVSTHost
     PLUGIN_CODE Ovst
     FORMATS AUv3 Standalone
     PRODUCT_NAME "OpenVSTHost"
+    MICROPHONE_PERMISSION_ENABLED TRUE
+    MICROPHONE_PERMISSION_TEXT "Audio input is used to process sound through plug-ins."
     IPHONE_SCREEN_ORIENTATIONS UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
     IPAD_SCREEN_ORIENTATIONS UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
     UI_FILE_SHARING_ENABLED TRUE
@@ -99,17 +101,17 @@ target_link_libraries(OpenVSTHost
         juce::juce_recommended_warning_flags
 )
 
+if(TARGET OpenVSTHost_Standalone)
+    set_target_properties(OpenVSTHost_Standalone PROPERTIES
+        XCODE_EMBED_FRAMEWORKS AppKitStub
+        XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY OFF
+        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks"
+    )
+endif()
+
+# The extension uses the app's copy of AppKitStub, so it does not embed its own
 if(TARGET OpenVSTHost_AUv3)
     set_target_properties(OpenVSTHost_AUv3 PROPERTIES
         XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks @executable_path/../../Frameworks"
     )
 endif()
-
-if(TARGET OpenVSTHost_AUv3)
-    set_target_properties(OpenVSTHost_AUv3 PROPERTIES
-        XCODE_EMBED_FRAMEWORKS AppKitStub
-        XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY OFF
-        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks @executable_path/../../Frameworks"
-    )
-    MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "Audio input is used to process sound through plug-ins."
