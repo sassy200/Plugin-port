@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(OpenVSTHost VERSION 1.0.0)
+project(OpenVSTHost VERSION 1.0.0 LANGUAGES C CXX OBJC OBJCXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,19 +72,19 @@ target_compile_definitions(OpenVSTHost
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
-        JUCE_PLUGINHOST_VST3=1
+        JUCE_PLUGINHOST_VST3=0   # JUCE's own VST3 host is Mac/Win/Linux only; we use EmulatedVST3Host instead
         JUCE_PLUGINHOST_AU=0
         JUCE_DISPLAY_SPLASH_SCREEN=0
 )
 
 set(UNICORN_IOS_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/unicorn_ios/lib")
-# FIX: Dynamically find all built Unicorn static libraries instead of hardcoding them
-file(GLOB UNICORN_LIBS "${UNICORN_IOS_LIB_DIR}/*.a")
 
 target_link_libraries(OpenVSTHost
     PRIVATE
         AppKitStub
-        ${UNICORN_LIBS}
+        "${UNICORN_IOS_LIB_DIR}/libunicorn.a"
+        "${UNICORN_IOS_LIB_DIR}/libaarch64-softmmu.a"
+        "${UNICORN_IOS_LIB_DIR}/libunicorn-common.a"
         juce::juce_audio_utils
         juce::juce_audio_processors
         juce::juce_gui_extra
