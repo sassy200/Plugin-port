@@ -9,12 +9,15 @@ MODULE_CPP="$JUCE_DIR/modules/juce_audio_processors/juce_audio_processors.cpp"
 echo "Patching JUCE 8 VST3 host for iOS..."
 
 python3 - <<EOF
+import re
+
 with open("$CPP_FILE", "r") as f:
     code = f.read()
 
-# Enable macOS CFBundle/dlopen loading path on iOS
-code = code.replace("#if JUCE_MAC", "#if JUCE_MAC || JUCE_IOS")
-code = code.replace("#if ! JUCE_MAC", "#if ! (JUCE_MAC || JUCE_IOS)")
+# FIX: Use regex with word boundaries to safely patch iOS VST3 hosting
+# without accidentally corrupting comments or other macros.
+code = re.sub(r'#if JUCE_MAC\b', '#if JUCE_MAC || JUCE_IOS', code)
+code = re.sub(r'#if ! JUCE_MAC\b', '#if ! (JUCE_MAC || JUCE_IOS)', code)
 
 with open("$CPP_FILE", "w") as f:
     f.write(code)
