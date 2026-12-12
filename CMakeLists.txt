@@ -21,8 +21,6 @@ juce_add_plugin(OpenVSTHost
     PRODUCT_NAME "OpenVSTHost"
     IPHONE_SCREEN_ORIENTATIONS UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
     IPAD_SCREEN_ORIENTATIONS UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
-    APP_GROUPS_ENABLED TRUE
-    APP_GROUP_IDS "group.com.openaudio.openvsthost"
     UI_FILE_SHARING_ENABLED TRUE
     SUPPORTS_OPENING_FILES_IN_PLACE TRUE
 )
