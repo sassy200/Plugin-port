@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "EmulatedVST3Host.h"
 #include <mach-o/loader.h>
 #include <mach-o/fat.h>
 #include <libkern/OSByteOrder.h>
@@ -10,6 +11,7 @@ OpenVSTHostProcessor::OpenVSTHostProcessor()
                       .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 {
     formatManager.addDefaultFormats();
+    formatManager.addFormat (new EmulatedVST3PluginFormat());
     scanAvailablePlugins();
 }
 
@@ -131,7 +133,7 @@ bool OpenVSTHostProcessor::validateMachOBinaryForiOS (const juce::File& binaryFi
                 hasIosPlatform = true;
             else if (bv->platform == PLATFORM_MACOS)
             {
-                outReason = "Unpatched macOS Mach-O (run patch_vst3_macho.sh on Mac first)";
+                outReason = "macOS Mach-O (routed to Unicorn TCI)";
                 return false;
             }
         }
@@ -154,7 +156,7 @@ bool OpenVSTHostProcessor::validateMachOBinaryForiOS (const juce::File& binaryFi
                 if (dylibName.contains ("/System/Library/Frameworks/AppKit.framework")
                     || dylibName.contains ("/System/Library/Frameworks/Cocoa.framework"))
                 {
-                    outReason = "Links desktop AppKit/Cocoa (run patch_vst3_macho.sh on Mac first)";
+                    outReason = "Links desktop AppKit/Cocoa (routed to Unicorn TCI)";
                     return false;
                 }
             }
@@ -171,7 +173,7 @@ bool OpenVSTHostProcessor::validateMachOBinaryForiOS (const juce::File& binaryFi
 
     if (! hasCodeSignature)
     {
-        outReason = "Unsigned binary (would trigger iOS AMFI SIGKILL)";
+        outReason = "Unsigned binary (routed to Unicorn TCI)";
         return false;
     }
 
@@ -272,49 +274,49 @@ void OpenVSTHostProcessor::scanAvailablePlugins()
     if (docsDir.isDirectory())
         searchDirs.addIfNotAlreadyThere (docsDir);
 
-    int skippedCount = 0;
-    juce::String lastSkipReason;
+    int nativeCount = 0;
+    int emulatedCount = 0;
 
     for (const auto& dir : searchDirs)
     {
         for (const auto& entry : juce::RangedDirectoryIterator (dir, true, "*.vst3", juce::File::findDirectories))
         {
             juce::String reason;
-            if (! validateVST3BundleForiOS (entry.getFile(), reason))
-            {
-                ++skippedCount;
-                lastSkipReason = entry.getFile().getFileName() + ": " + reason;
-                continue;
-            }
+            bool isNativePatched = validateVST3BundleForiOS (entry.getFile(), reason);
 
             for (int i = 0; i < formatManager.getNumFormats(); ++i)
             {
                 auto* format = formatManager.getFormat (i);
-                juce::OwnedArray<juce::PluginDescription> foundTypes;
-                format->findAllTypesForFile (foundTypes, entry.getFile().getFullPathName());
-                for (auto* desc : foundTypes)
-                    knownPluginList.addType (*desc);
+                bool isEmulatedFmt = (format->getName() == "VST3-Emulated");
+
+                // Pre-patched signed bundles -> native dlopen; unpatched Files imports -> Unicorn TCI emulator
+                if ((isNativePatched && ! isEmulatedFmt) || (! isNativePatched && isEmulatedFmt))
+                {
+                    juce::OwnedArray<juce::PluginDescription> foundTypes;
+                    format->findAllTypesForFile (foundTypes, entry.getFile().getFullPathName());
+                    for (auto* desc : foundTypes)
+                    {
+                        knownPluginList.addType (*desc);
+                        if (isEmulatedFmt)
+                            ++emulatedCount;
+                        else
+                            ++nativeCount;
+                    }
+                }
             }
         }
     }
 
-    if (skippedCount > 0)
-    {
-        statusMessage = "Found " + juce::String (knownPluginList.getNumTypes())
-                        + " VST3(s). Skipped " + juce::String (skippedCount)
-                        + " (" + lastSkipReason + ")";
-    }
-    else
-    {
-        statusMessage = "Found " + juce::String (knownPluginList.getNumTypes()) + " VST3 plugin(s).";
-    }
+    statusMessage = "Found " + juce::String (knownPluginList.getNumTypes())
+                    + " VST3(s) (" + juce::String (nativeCount) + " native, "
+                    + juce::String (emulatedCount) + " emulated).";
 }
 
 juce::StringArray OpenVSTHostProcessor::getDiscoveredPluginNames() const
 {
     juce::StringArray names;
     for (const auto& desc : knownPluginList.getTypes())
-        names.add (desc.name + " (" + desc.manufacturerName + ")");
+        names.add (desc.name + " [" + desc.pluginFormatName + "]");
     return names;
 }
 
@@ -333,7 +335,7 @@ void OpenVSTHostProcessor::loadPluginByIndex (int index)
             const juce::ScopedLock sl (pluginLock);
             hostedPlugin = std::move (instance);
         }
-        statusMessage = "Loaded: " + types[index].name;
+        statusMessage = "Loaded (" + types[index].pluginFormatName + "): " + types[index].name;
         if (onPluginLoaded)
             onPluginLoaded();
     }
