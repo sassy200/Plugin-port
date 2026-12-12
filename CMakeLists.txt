@@ -113,4 +113,5 @@ if(TARGET OpenVSTHost_AUv3)
         XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY OFF
         XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks @executable_path/../../Frameworks"
     )
-endif()
+    MICROPHONE_PERMISSION_ENABLED TRUE
+    MICROPHONE_PERMISSION_TEXT "Audio input is used to process sound through plug-ins."
