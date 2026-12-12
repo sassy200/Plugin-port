@@ -155,7 +155,19 @@ void OpenVSTHostEditor::handlePickedZipPath (const juce::String& localZipPath)
         return;
     }
 
+    if (zipFile.hasFileExtension ("dmg;pkg"))
+    {
+        statusLabel.setText ("DMG/PKG can't be opened here. Extract the .vst3 and zip it.", juce::dontSendNotification);
+        return;
+    }
+
     juce::ZipFile zip (zipFile);
+    if (zip.getNumEntries() == 0)
+    {
+        statusLabel.setText ("Not a readable ZIP: " + zipFile.getFileName(), juce::dontSendNotification);
+        return;
+    }
+
     auto targetDir = audioProcessor.getSharedPluginDirectory();
     auto result = zip.uncompressTo (targetDir, true);
 
