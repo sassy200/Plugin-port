@@ -8,7 +8,6 @@ on:
 jobs:
   build:
     runs-on: macos-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -39,10 +38,27 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Patch & Inject Bundled VST3 Plugins into .app
+      - name: Patch & Inject Bundled VST3 Plugins + AppKitStub into .app and .appex
         run: |
           APP_PATH=$(find $RUNNER_TEMP/OpenVSTHost.xcarchive/Products/Applications -name "*.app" | head -n 1)
+          APPEX_PATH=$(find "$APP_PATH/PlugIns" -name "*.appex" | head -n 1 || true)
+
           bash scripts/patch_vst3_macho.sh PluginsToBundle "$APP_PATH/BundledVST3"
+
+          if [ -n "$APPEX_PATH" ] && [ -d "$APPEX_PATH" ]; then
+            mkdir -p "$APPEX_PATH/BundledVST3"
+            cp -R "$APP_PATH/BundledVST3"/* "$APPEX_PATH/BundledVST3/" 2>/dev/null || true
+          fi
+
+          STUB_FW=$(find $RUNNER_TEMP/OpenVSTHost.xcarchive ~/Library/Developer/Xcode/DerivedData build -name "AppKitStub.framework" -type d 2>/dev/null | head -n 1 || true)
+          if [ -n "$STUB_FW" ] && [ -d "$STUB_FW" ]; then
+            mkdir -p "$APP_PATH/Frameworks"
+            cp -Rn "$STUB_FW" "$APP_PATH/Frameworks/" 2>/dev/null || true
+            if [ -n "$APPEX_PATH" ] && [ -d "$APPEX_PATH" ]; then
+              mkdir -p "$APPEX_PATH/Frameworks"
+              cp -Rn "$STUB_FW" "$APPEX_PATH/Frameworks/" 2>/dev/null || true
+            fi
+          fi
 
       - name: Package Unsigned .ipa (With AUv3 .appex)
         run: |
