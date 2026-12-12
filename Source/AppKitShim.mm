@@ -114,20 +114,22 @@
     }
 }
 @end
-__attribute__((constructor))
-static void RegisterAppKitRuntimeShims(void) {
-    if (!objc_getClass("NSView")) {
-        Class cls = objc_allocateClassPair([ShimNSView class], "NSView", 0);
-        objc_registerClassPair(cls);
-    }
-    if (!objc_getClass("NSWindow")) {
-        Class cls = objc_allocateClassPair([ShimNSWindow class], "NSWindow", 0);
-        objc_registerClassPair(cls);
-    }
-    if (!objc_getClass("NSEvent")) {
-        Class cls = objc_allocateClassPair([ShimNSEvent class], "NSEvent", 0);
-        objc_registerClassPair(cls);
-    }
+static void EnsureAppKitRuntimeShimsRegistered(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (!objc_getClass("NSView")) {
+            if (Class cls = objc_allocateClassPair([ShimNSView class], "NSView", 0))
+                objc_registerClassPair(cls);
+        }
+        if (!objc_getClass("NSWindow")) {
+            if (Class cls = objc_allocateClassPair([ShimNSWindow class], "NSWindow", 0))
+                objc_registerClassPair(cls);
+        }
+        if (!objc_getClass("NSEvent")) {
+            if (Class cls = objc_allocateClassPair([ShimNSEvent class], "NSEvent", 0))
+                objc_registerClassPair(cls);
+        }
+    });
 }
 
 @interface DesktopPluginHostUIView : UIView
@@ -254,6 +256,7 @@ static void RegisterAppKitRuntimeShims(void) {
 @end
 
 extern "C" void* CreateDesktopPluginHostView(CGRect frame, void** outNSViewPtr) {
+    EnsureAppKitRuntimeShimsRegistered();
     DesktopPluginHostUIView* host = [[DesktopPluginHostUIView alloc] initWithFrame:frame];
     if (outNSViewPtr)
         *outNSViewPtr = (void*)host.rootNSView;
