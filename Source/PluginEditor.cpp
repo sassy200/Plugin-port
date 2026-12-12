@@ -1,6 +1,28 @@
 #include "PluginEditor.h"
 #include "AppKitShim.h"
 
+namespace
+{
+struct ZipPickerContext
+{
+    juce::Component::SafePointer<OpenVSTHostEditor> editor;
+};
+
+void onZipPicked (const char* localFilePath, void* userData)
+{
+    std::unique_ptr<ZipPickerContext> ctx (static_cast<ZipPickerContext*> (userData));
+    if (ctx == nullptr || ctx->editor == nullptr)
+        return;
+
+    juce::String pathStr = (localFilePath != nullptr) ? juce::String::fromUTF8 (localFilePath) : juce::String();
+    juce::MessageManager::callAsync ([safeEditor = ctx->editor, pathStr]()
+    {
+        if (safeEditor != nullptr)
+            safeEditor->handlePickedZipPath (pathStr);
+    });
+}
+}
+
 OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
     : AudioProcessorEditor (&p), audioProcessor (p)
 {
@@ -20,7 +42,6 @@ OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
     addAndMakeVisible (scanButton);
     scanButton.onClick = [this]
     {
-        audioProcessor.patchAllImportedVST3Binaries();
         audioProcessor.scanAvailablePlugins();
         refreshPluginDropdown();
         statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
@@ -30,6 +51,7 @@ OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
     importZipButton.onClick = [this] { importZipBundle(); };
 
     addAndMakeVisible (genericToggle);
+    genericToggle.setButtonText ("Generic UI");
     genericToggle.setToggleState (false, juce::dontSendNotification);
     genericToggle.onClick = [this] { rebuildHostedEditor(); };
 
@@ -37,14 +59,18 @@ OpenVSTHostEditor::OpenVSTHostEditor (OpenVSTHostProcessor& p)
     statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
     statusLabel.setJustificationType (juce::Justification::centredLeft);
 
-    audioProcessor.onPluginLoaded = [this]
+    juce::Component::SafePointer<OpenVSTHostEditor> safeThis (this);
+    audioProcessor.onPluginLoaded = [safeThis]
     {
-        juce::MessageManager::callAsync ([this] { rebuildHostedEditor(); });
+        juce::MessageManager::callAsync ([safeThis]
+        {
+            if (safeThis != nullptr)
+                safeThis->rebuildHostedEditor();
+        });
     };
 
     refreshPluginDropdown();
     rebuildHostedEditor();
-
     setSize (760, 560);
 }
 
@@ -74,20 +100,19 @@ void OpenVSTHostEditor::rebuildHostedEditor()
 
     if (! genericToggle.getToggleState() && plugin->hasEditor())
     {
-        void* nsViewPtr = nullptr;
-        void* hostUIView = CreateDesktopPluginHostView (CGRectMake (0, 0, 740, 480), &nsViewPtr);
-
-        nativeHostViewComponent = std::make_unique<juce::UIViewComponent>();
-        nativeHostViewComponent->setView (hostUIView);
-        addAndMakeVisible (nativeHostViewComponent.get());
-
         if (auto* editor = plugin->createEditor())
         {
             hostedPluginEditor.reset (editor);
-            hostedPluginEditor->addToDesktop (0, nsViewPtr);
-            hostedPluginEditor->setVisible (true);
-            setSize (juce::jmax (500, hostedPluginEditor->getWidth() + 20),
-                     juce::jmax (400, hostedPluginEditor->getHeight() + 86));
+            addAndMakeVisible (hostedPluginEditor.get());
+
+            auto targetW = juce::jlimit (400, 1100, editor->getWidth());
+            auto targetH = juce::jlimit (300, 800, editor->getHeight());
+            setSize (targetW + 24, targetH + 90);
+        }
+        else
+        {
+            hostedPluginEditor = std::make_unique<juce::GenericAudioProcessorEditor> (*plugin);
+            addAndMakeVisible (hostedPluginEditor.get());
         }
     }
     else
@@ -101,31 +126,49 @@ void OpenVSTHostEditor::rebuildHostedEditor()
 
 void OpenVSTHostEditor::importZipBundle()
 {
-    fileChooser = std::make_unique<juce::FileChooser> ("Select zipped .vst3 bundle", juce::File(), "*.zip");
-    auto flags = juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles;
+    auto* peer = getPeer();
+    void* nativeHandle = (peer != nullptr) ? peer->getNativeHandle() : nullptr;
 
-    fileChooser->launchAsync (flags, [this] (const juce::FileChooser& fc)
+    if (nativeHandle == nullptr)
     {
-        auto file = fc.getResult();
-        if (! file.existsAsFile())
-            return;
+        statusLabel.setText ("Cannot present picker: view peer not attached.", juce::dontSendNotification);
+        return;
+    }
 
-        juce::ZipFile zip (file);
-        auto targetDir = audioProcessor.getSharedPluginDirectory();
-        auto result = zip.uncompressTo (targetDir, true);
+    statusLabel.setText ("Opening Files picker...", juce::dontSendNotification);
+    auto* ctx = new ZipPickerContext { juce::Component::SafePointer<OpenVSTHostEditor> (this) };
+    PresentiOSZipDocumentPicker (nativeHandle, onZipPicked, ctx);
+}
 
-        if (result.wasOk())
-        {
-            int patched = audioProcessor.patchAllImportedVST3Binaries();
-            audioProcessor.scanAvailablePlugins();
-            refreshPluginDropdown();
-            statusLabel.setText ("Imported & patched " + juce::String (patched) + " VST3(s).", juce::dontSendNotification);
-        }
-        else
-        {
-            statusLabel.setText ("Zip error: " + result.getErrorMessage(), juce::dontSendNotification);
-        }
-    });
+void OpenVSTHostEditor::handlePickedZipPath (const juce::String& localZipPath)
+{
+    if (localZipPath.isEmpty())
+    {
+        statusLabel.setText ("Import cancelled.", juce::dontSendNotification);
+        return;
+    }
+
+    juce::File zipFile (localZipPath);
+    if (! zipFile.existsAsFile())
+    {
+        statusLabel.setText ("Picked zip file is inaccessible.", juce::dontSendNotification);
+        return;
+    }
+
+    juce::ZipFile zip (zipFile);
+    auto targetDir = audioProcessor.getSharedPluginDirectory();
+    auto result = zip.uncompressTo (targetDir, true);
+
+    if (result.wasOk())
+    {
+        audioProcessor.scanAvailablePlugins();
+        refreshPluginDropdown();
+        statusLabel.setText (audioProcessor.getStatusMessage(), juce::dontSendNotification);
+    }
+    else
+    {
+        statusLabel.setText ("Zip error: " + result.getErrorMessage(), juce::dontSendNotification);
+    }
 }
 
 void OpenVSTHostEditor::paint (juce::Graphics& g)
@@ -136,9 +179,9 @@ void OpenVSTHostEditor::paint (juce::Graphics& g)
 void OpenVSTHostEditor::resized()
 {
     auto area = getLocalBounds().reduced (10);
-
     auto topBar = area.removeFromTop (36);
-    genericToggle.setBounds (topBar.removeFromRight (75));
+
+    genericToggle.setBounds (topBar.removeFromRight (85));
     topBar.removeFromRight (6);
     importZipButton.setBounds (topBar.removeFromRight (95));
     topBar.removeFromRight (6);
@@ -150,8 +193,6 @@ void OpenVSTHostEditor::resized()
     statusLabel.setBounds (area.removeFromTop (24));
     area.removeFromTop (8);
 
-    if (nativeHostViewComponent != nullptr)
-        nativeHostViewComponent->setBounds (area);
-    else if (hostedPluginEditor != nullptr)
+    if (hostedPluginEditor != nullptr)
         hostedPluginEditor->setBounds (area);
 }
