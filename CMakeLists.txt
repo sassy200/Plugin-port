@@ -99,11 +99,9 @@ target_link_libraries(OpenVSTHost
         juce::juce_recommended_warning_flags
 )
 
-if(TARGET OpenVSTHost_Standalone)
-    set_target_properties(OpenVSTHost_Standalone PROPERTIES
-        XCODE_EMBED_FRAMEWORKS AppKitStub
-        XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY OFF
-        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks"
+if(TARGET OpenVSTHost_AUv3)
+    set_target_properties(OpenVSTHost_AUv3 PROPERTIES
+        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks @executable_path/../../Frameworks"
     )
 endif()
 
