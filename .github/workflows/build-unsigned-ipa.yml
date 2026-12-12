@@ -12,16 +12,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Clone & Patch JUCE 8 for iOS VST3 Hosting
+      - name: Make sure the source fixes are applied
         run: |
-          HOST="https://github.com"
-          REPO="juce-framework/JUCE.git"
-          git clone --depth 1 --branch 8.0.4 "${HOST}/${REPO}" JUCE
-          bash scripts/patch_juce_ios_vst3.sh JUCE
+          PATCH=$(find . -name "*.patch" | head -n 1)
+          if [ -z "$PATCH" ]; then
+            echo "::warning::No .patch file in the repo, so the source fixes could not be checked"
+          elif git apply --reverse --check --include="Source/*" "$PATCH" 2>/dev/null; then
+            echo "Source fixes were already applied"
+          elif git apply --check --include="Source/*" "$PATCH"; then
+            git apply --include="Source/*" "$PATCH"
+            echo "::warning::Source fixes were NOT in the repo. Applied them for this build"
+          else
+            echo "::error::Source files match neither the old nor the fixed version"
+            exit 1
+          fi
+
+      - name: Clone JUCE 8
+        run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
 
       - name: Build Unicorn-TCI (Non-JIT ARM64 Interpreter) for iOS
-        run: |
-          bash scripts/build_unicorn_ios_tci.sh
+        run: bash scripts/build_unicorn_ios_tci.sh
 
       - name: Configure CMake for iOS
         run: |
@@ -34,7 +44,7 @@ jobs:
         run: |
           xcodebuild archive \
             -project build/OpenVSTHost.xcodeproj \
-            -scheme OpenVSTHost_All \
+            -scheme OpenVSTHost_Standalone \
             -configuration Release \
             -sdk iphoneos \
             -archivePath $RUNNER_TEMP/OpenVSTHost.xcarchive \
@@ -42,7 +52,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      - name: Patch & Inject Bundled VST3 Plugins + AppKitStub into .app and .appex
+      - name: Inject Bundled VST3 Plugins and AppKitStub
         run: |
           APP_PATH=$(find $RUNNER_TEMP/OpenVSTHost.xcarchive/Products/Applications -name "*.app" | head -n 1)
           APPEX_PATH=$(find "$APP_PATH/PlugIns" -name "*.appex" | head -n 1 || true)
@@ -58,11 +68,14 @@ jobs:
           if [ -n "$STUB_FW" ] && [ -d "$STUB_FW" ]; then
             mkdir -p "$APP_PATH/Frameworks"
             cp -Rn "$STUB_FW" "$APP_PATH/Frameworks/" 2>/dev/null || true
-            if [ -n "$APPEX_PATH" ] && [ -d "$APPEX_PATH" ]; then
-              mkdir -p "$APPEX_PATH/Frameworks"
-              cp -Rn "$STUB_FW" "$APPEX_PATH/Frameworks/" 2>/dev/null || true
-            fi
           fi
+
+      - name: Check app contents
+        run: |
+          APP=$(find $RUNNER_TEMP/OpenVSTHost.xcarchive/Products/Applications -name "*.app" | head -n 1)
+          ls "$APP/PlugIns" "$APP/Frameworks/AppKitStub.framework"
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension" "$APP/PlugIns/"*.appex/Info.plist
 
       - name: Package Unsigned .ipa (With AUv3 .appex)
         run: |
