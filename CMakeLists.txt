@@ -4,14 +4,32 @@ project(OpenVSTHost VERSION 1.0.0)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Minimal AppKitStub dynamic framework for iOS
+add_library(AppKitStub SHARED
+    Source/AppKitStub/AppKitStub.c
+    Source/AppKitStub/AppKitStub.h
+)
+
+set_target_properties(AppKitStub PROPERTIES
+    FRAMEWORK TRUE
+    MACOSX_FRAMEWORK_IDENTIFIER com.openaudio.appkitstub
+    OUTPUT_NAME AppKitStub
+    XCODE_ATTRIBUTE_LD_DYLIB_INSTALL_NAME "@rpath/AppKitStub.framework/AppKitStub"
+    XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "15.0"
+    XCODE_ATTRIBUTE_SKIP_INSTALL "YES"
+    XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY ""
+    XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED "NO"
+    XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
+)
+
 add_subdirectory(JUCE)
 
 juce_add_plugin(OpenVSTHost
     COMPANY_NAME "OpenAudio"
     BUNDLE_ID "com.openaudio.openvsthost"
-    IS_SYNTH FALSE
-    NEEDS_MIDI_INPUT FALSE
-    NEEDS_MIDI_OUTPUT FALSE
+    IS_SYNTH TRUE
+    NEEDS_MIDI_INPUT TRUE
+    NEEDS_MIDI_OUTPUT TRUE
     IS_MIDI_EFFECT FALSE
     EDITOR_WANTS_KEYBOARD_FOCUS TRUE
     COPY_PLUGIN_AFTER_BUILD FALSE
@@ -23,6 +41,7 @@ juce_add_plugin(OpenVSTHost
     IPAD_SCREEN_ORIENTATIONS UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
     UI_FILE_SHARING_ENABLED TRUE
     SUPPORTS_OPENING_FILES_IN_PLACE TRUE
+    AU_SANDBOX_SAFE TRUE
 )
 
 target_sources(OpenVSTHost
@@ -33,6 +52,10 @@ target_sources(OpenVSTHost
         Source/PluginEditor.h
         Source/AppKitShim.h
         Source/AppKitShim.mm
+)
+
+set_source_files_properties(Source/AppKitShim.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
 )
 
 target_compile_definitions(OpenVSTHost
@@ -47,14 +70,33 @@ target_compile_definitions(OpenVSTHost
 
 target_link_libraries(OpenVSTHost
     PRIVATE
+        AppKitStub
         juce::juce_audio_utils
         juce::juce_audio_processors
         juce::juce_gui_extra
         "-framework Metal"
         "-framework QuartzCore"
         "-framework CoreGraphics"
+        "-framework UIKit"
+        "-framework UniformTypeIdentifiers"
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags
 )
+
+if(TARGET OpenVSTHost_Standalone)
+    set_target_properties(OpenVSTHost_Standalone PROPERTIES
+        XCODE_EMBED_FRAMEWORKS AppKitStub
+        XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY OFF
+        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks"
+    )
+endif()
+
+if(TARGET OpenVSTHost_AUv3)
+    set_target_properties(OpenVSTHost_AUv3 PROPERTIES
+        XCODE_EMBED_FRAMEWORKS AppKitStub
+        XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY OFF
+        XCODE_ATTRIBUTE_LD_RUNPATH_SEARCH_PATHS "@executable_path/Frameworks @executable_path/../../Frameworks"
+    )
+endif()
