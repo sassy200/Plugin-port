@@ -131,6 +131,12 @@ static void EnsureAppKitRuntimeShimsRegistered(void) {
     });
 }
 
+// FIX: Force register AppKit shims immediately when the dynamic framework is loaded into memory
+__attribute__((constructor))
+static void initializeAppKitShimsEarly() {
+    EnsureAppKitRuntimeShimsRegistered();
+}
+
 @interface DesktopPluginHostUIView : UIView
 @property (nonatomic, strong) ShimNSView* rootNSView;
 @property (nonatomic, strong) ShimNSWindow* shimWindow;
